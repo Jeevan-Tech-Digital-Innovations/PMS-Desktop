@@ -1,6 +1,6 @@
 name: macOS test build
 
-# Test DMG (universal: Apple Silicon and Intel) against staging. Ad-hoc signed, not notarized, never released.
+# Test DMG (universal: Apple Silicon and Intel) against production. Ad-hoc signed, not notarized, never released.
 on:
   push:
     branches:
@@ -14,9 +14,9 @@ jobs:
   build:
     runs-on: macos-latest
     env:
-      PMS_API_URL: ${{ vars.PMS_API_URL_STAGING || 'https://stagingpmsapi.enjev.com/api/v1' }}
-      AXIS_API_URL: ${{ vars.AXIS_API_URL_STAGING || 'https://stagingaxisapi.enjev.com' }}
-      PMS_WEB_URL: ${{ vars.PMS_WEB_URL_STAGING || 'https://stagingpms.enjev.com' }}
+      PMS_API_URL: ${{ vars.PMS_API_URL_PRODUCTION || 'https://pmsapi.enjev.com/api/v1' }}
+      AXIS_API_URL: ${{ vars.AXIS_API_URL_PRODUCTION || 'https://axisapi.enjev.com' }}
+      PMS_WEB_URL: ${{ vars.PMS_WEB_URL_PRODUCTION || 'https://pms.enjev.com' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,11 +36,11 @@ jobs:
           workspaces: src-tauri
 
       - name: Build DMG
-        run: npm run tauri build -- --target universal-apple-darwin --bundles app,dmg --config src-tauri/tauri.staging.conf.json
+        run: npm run tauri build -- --target universal-apple-darwin --bundles app,dmg
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pms-desktop-staging-macos
+          name: pms-desktop-production-macos
           path: src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 14
