@@ -844,6 +844,11 @@ impl Core {
                     log::debug!("screenshot capture failed: {e}");
                 } else {
                     log::warn!("screenshot capture failed (further failures are not logged this run): {e}");
+                    #[cfg(target_os = "macos")]
+                    self.ui.notify(
+                        "Screenshots are off",
+                        "Allow PMS Desktop in System Settings > Privacy & Security > Screen Recording, then reopen it.",
+                    );
                 }
             }
         }

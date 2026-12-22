@@ -91,6 +91,11 @@ pub fn run() {
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            // Ask for Screen Recording at start-up, not at the first screenshot minutes later.
+            #[cfg(target_os = "macos")]
+            if let Err(e) = tracker::screenshot::ensure_screen_access() {
+                log::warn!("{e}");
+            }
             let core = setup_core;
             log::info!(
                 "{} {} starting ({}, API {}, dev {}, linux session {:?})",
@@ -125,6 +130,9 @@ pub fn run() {
         .build(context)
         .expect("error while building PMS Desktop")
         .run(|app, event| match event {
+            // Opening the app again from Finder or Spotlight shows the window.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => tray::show_window(app),
             // Keep running in the tray when no window is visible; explicit `exit(code)` still quits.
             RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
             // Last chance to stop a running timer. On Windows, tao turns WM_ENDSESSION (shutdown, restart, log-off)

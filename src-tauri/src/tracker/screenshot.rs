@@ -127,9 +127,28 @@ pub fn process(images: &[RgbaImage], blur: bool) -> Result<Vec<u8>, String> {
     encode_jpeg(&img, JPEG_QUALITY)
 }
 
+/// macOS Screen Recording permission. Without it the OS returns only the wallpaper instead of an error,
+/// so it is checked before every capture. The first request shows the system prompt; later ones do nothing.
+#[cfg(target_os = "macos")]
+pub fn ensure_screen_access() -> Result<(), String> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    // SAFETY: both take no arguments and only query or request the permission.
+    if unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
+        Ok(())
+    } else {
+        Err("Screen Recording permission is not granted".to_string())
+    }
+}
+
 /// Capture every monitor, ordered left to right. Blocking: call via `spawn_blocking`.
 #[cfg(not(target_os = "linux"))]
 pub fn capture_all() -> Result<Vec<RgbaImage>, String> {
+    #[cfg(target_os = "macos")]
+    ensure_screen_access()?;
     let mut monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
     monitors.sort_by_key(|m| (m.x().unwrap_or(0), m.y().unwrap_or(0)));
     let mut images = Vec::new();
