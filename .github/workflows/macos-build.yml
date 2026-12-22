@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       PMS_API_URL: ${{ vars.PMS_API_URL_PRODUCTION || 'https://pmsapi.enjev.com/api/v1' }}
       AXIS_API_URL: ${{ vars.AXIS_API_URL_PRODUCTION || 'https://axisapi.enjev.com' }}
