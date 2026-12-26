@@ -1,5 +1,6 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { CommandName } from "./lib/types";
 import { WAYLAND_NOTICE_KEY, WAYLAND_NOTICE_TEXT } from "./components/WaylandNotice/WaylandNotice";
 import { setupApp, TASK } from "./test/helpers";
 
@@ -30,6 +31,34 @@ describe("sign in", () => {
     expect(await screen.findByText(/activity \(screenshots, apps and idle time\)/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Accept" }));
     expect(await screen.findByRole("button", { name: "Start" })).toBeDisabled();
+  });
+});
+
+describe("network recovery", () => {
+  it("shows waiting-for-connection instead of the sign-in form while a session is restoring", async () => {
+    const { mock } = setupApp();
+    await screen.findByLabelText("Email");
+    act(() => mock.setRestoring(true));
+    expect(await screen.findByRole("heading", { name: "Waiting for connection" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+  });
+
+  it("reloads a failed project list when the connection returns", async () => {
+    const { mock } = setupApp({ signedIn: true });
+    const invoke = mock.invoke.bind(mock);
+    let down = true;
+    vi.spyOn(mock, "invoke").mockImplementation(((cmd: CommandName, ...args: never[]) => {
+      if (down && cmd === "list_projects") return Promise.reject({ code: "offline", message: "You appear to be offline." });
+      return invoke(cmd, ...(args as []));
+    }) as never);
+    expect(await screen.findByRole("alert")).toHaveTextContent("You appear to be offline.");
+
+    act(() => mock.setOnline(false));
+    down = false;
+    act(() => mock.setOnline(true));
+
+    expect(await screen.findByRole("option", { name: /Internal Operations/ })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
 

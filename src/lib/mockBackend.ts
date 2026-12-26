@@ -150,6 +150,7 @@ const IDLE_TIMER: TimerSnapshot = {
   breakInfo: null,
   queued: 0,
   online: true,
+  restoring: false,
 };
 
 export class MockBackend implements Backend {
@@ -216,6 +217,11 @@ export class MockBackend implements Backend {
       t.todayBreakSeconds += 1;
     }
     if (!t.online) t.queued += 1;
+    this.emitTimer();
+  }
+
+  setRestoring(restoring: boolean): void {
+    this.timer.restoring = restoring;
     this.emitTimer();
   }
 
@@ -372,6 +378,9 @@ export class MockBackend implements Backend {
       case "recent_tasks":
         return this.recents.slice(0, 5);
       case "get_timer":
+        return this.snapshot();
+      case "retry_connection":
+        this.setOnline(true);
         return this.snapshot();
       case "start_timer": {
         const { task } = a as unknown as Commands["start_timer"][0];

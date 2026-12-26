@@ -16,6 +16,7 @@ export const STOPPED_TIMER: TimerSnapshot = {
   breakInfo: null,
   queued: 0,
   online: true,
+  restoring: false,
 };
 
 export type Toast = { id: number; kind: ToastKind; message: string };
@@ -247,5 +248,6 @@ export class AppStore {
     return this.timerCommand(() => api.overtimeDecision(continueOvertime));
   }
 
+  retryConnection = () => this.timerCommand(() => api.retryConnection());
   openPms = () => this.guarded(() => api.openPmsWeb());
 }

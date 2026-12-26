@@ -67,6 +67,11 @@ pub async fn get_timer(core: CoreState<'_>) -> AppResult<TimerSnapshot> {
 }
 
 #[tauri::command]
+pub async fn retry_connection(core: CoreState<'_>) -> AppResult<TimerSnapshot> {
+    Ok(core.retry_connection().await)
+}
+
+#[tauri::command]
 pub async fn start_timer(core: CoreState<'_>, task: TaskRef) -> AppResult<TimerSnapshot> {
     core.start_timer(task).await
 }

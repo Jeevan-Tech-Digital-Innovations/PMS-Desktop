@@ -35,12 +35,20 @@ pub trait SecretStore: Send + Sync {
 pub struct KeychainStore {
     service: &'static str,
     memory: MemoryStore,
+    /// Last value seen in the keychain, used only when a read fails (a keyring that is locked or restarting
+    /// after sleep must not look like "signed out").
+    cache: MemoryStore,
     warned: AtomicBool,
 }
 
 impl KeychainStore {
     pub fn new() -> Self {
-        Self { service: KEYCHAIN_SERVICE, memory: MemoryStore::default(), warned: AtomicBool::new(false) }
+        Self {
+            service: KEYCHAIN_SERVICE,
+            memory: MemoryStore::default(),
+            cache: MemoryStore::default(),
+            warned: AtomicBool::new(false),
+        }
     }
 
     fn warn_once(&self, what: &str, key: &str, e: &keyring::Error) {
@@ -59,15 +67,25 @@ impl Default for KeychainStore {
 impl SecretStore for KeychainStore {
     fn get(&self, key: &str) -> Option<String> {
         if let Some(v) = self.memory.get(key) {
+            // An earlier write failed, so the keychain still holds the previous (rotated) value: try again.
+            if keyring::Entry::new(self.service, key).and_then(|e| e.set_password(&v)).is_ok() {
+                self.memory.delete(key);
+                self.cache.set(key, &v);
+            }
             return Some(v);
         }
-        let entry = keyring::Entry::new(self.service, key).ok()?;
-        match entry.get_password() {
-            Ok(v) if !v.is_empty() => Some(v),
-            Ok(_) | Err(keyring::Error::NoEntry) => None,
+        match keyring::Entry::new(self.service, key).and_then(|e| e.get_password()) {
+            Ok(v) if !v.is_empty() => {
+                self.cache.set(key, &v);
+                Some(v)
+            }
+            Ok(_) | Err(keyring::Error::NoEntry) => {
+                self.cache.delete(key);
+                None
+            }
             Err(e) => {
                 self.warn_once("read", key, &e);
-                None
+                self.cache.get(key)
             }
         }
     }
@@ -76,6 +94,7 @@ impl SecretStore for KeychainStore {
         match keyring::Entry::new(self.service, key).and_then(|e| e.set_password(value)) {
             Ok(()) => {
                 self.memory.delete(key);
+                self.cache.set(key, value);
                 true
             }
             Err(e) => {
@@ -87,6 +106,7 @@ impl SecretStore for KeychainStore {
     }
     fn delete(&self, key: &str) {
         self.memory.delete(key);
+        self.cache.delete(key);
         if let Ok(e) = keyring::Entry::new(self.service, key) {
             let _ = e.delete_credential();
         }
@@ -195,6 +215,21 @@ struct SwitchResponse {
     active_tenant_id: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+}
+
+/// Whether a refresh response really says "this session is over". Only Axis may sign the employee out: after a
+/// sleep or a network change the answer can come from a captive portal, proxy, firewall or Cloudflare instead,
+/// and those must be retried.
+fn is_session_rejected(status: u16, body: &str) -> bool {
+    let lower = body.trim_start().to_ascii_lowercase();
+    if lower.contains("cloudflare") || lower.contains("error code: 10") {
+        return false;
+    }
+    match status {
+        401 => !lower.starts_with('<'),
+        400 | 403 => serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v.is_object()),
+        _ => false,
+    }
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -376,7 +411,7 @@ impl Auth {
                     .map_err(|_| AppError::server("Unexpected refresh response from Axis."))?;
                 self.apply(r)
             }
-            400 | 401 | 403 if !text.contains("error code: 1010") => {
+            _ if is_session_rejected(status, &text) => {
                 log::warn!("Axis rejected the refresh token ({status}); signing out");
                 let was_signed_in = self.is_signed_in();
                 self.store.delete(REFRESH_KEY);
@@ -386,7 +421,8 @@ impl Auth {
                 }
                 Err(AppError::unauthorized("Your session has ended. Please sign in again."))
             }
-            _ => Err(AppError::from_status(status, &text)),
+            // Anything else is temporary (retryable): the stored session is kept.
+            _ => Err(AppError::server(format!("Couldn't renew your session ({status}). We'll retry automatically."))),
         }
     }
 
@@ -436,6 +472,8 @@ impl Auth {
 
     /// Revoke the refresh token at Axis (best effort) and forget everything locally.
     pub async fn sign_out(&self) {
+        // Wait for a refresh in flight, or it would store a new token after we deleted this one.
+        let _guard = self.refresh_lock.lock().await;
         if let Some(rt) = self.store.get(REFRESH_KEY) {
             let res = self.post_json("mobile/logout", json!({ "refresh_token": rt }), None).await;
             if let Err(e) = res {
@@ -472,6 +510,22 @@ mod tests {
         assert!(auth.is_signed_in());
         assert!(auth.has_stored_session());
         assert_eq!(auth.identity().unwrap().active_tenant_id, "t1");
+    }
+
+    #[test]
+    fn only_axis_can_end_the_session() {
+        assert!(is_session_rejected(401, r#"{"message":"Refresh token revoked"}"#));
+        assert!(is_session_rejected(401, ""));
+        assert!(is_session_rejected(400, r#"{"error":"invalid_grant"}"#));
+        assert!(is_session_rejected(403, r#"{"message":"User disabled"}"#));
+        // Captive portal, proxy, firewall, Cloudflare, server trouble.
+        assert!(!is_session_rejected(403, "<html><body>Sign in to Wi-Fi</body></html>"));
+        assert!(!is_session_rejected(401, "<!DOCTYPE html><title>Proxy login</title>"));
+        assert!(!is_session_rejected(403, "error code: 1010"));
+        assert!(!is_session_rejected(403, r#"{"title":"Error 1020","type":"https://developers.cloudflare.com/x"}"#));
+        assert!(!is_session_rejected(400, "Bad Request"));
+        assert!(!is_session_rejected(429, r#"{"message":"slow down"}"#));
+        assert!(!is_session_rejected(503, ""));
     }
 
     #[test]
