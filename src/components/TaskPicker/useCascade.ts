@@ -19,21 +19,38 @@ export function useCascade() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const token = useRef(0);
+  /** Repeats the request that failed last. */
+  const failed = useRef<(() => void) | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
+    setLoading(true);
     api
       .listProjects()
       .then((p) => live && setProjects(p))
-      .catch((e) => live && setError(toAppError(e).message))
+      .catch((e) => {
+        if (!live) return;
+        failed.current = () => setAttempt((n) => n + 1);
+        setError(toAppError(e).message);
+      })
       .finally(() => live && setLoading(false));
     return () => {
       live = false;
     };
+  }, [attempt]);
+
+  const retry = useCallback(() => {
+    const again = failed.current;
+    failed.current = null;
+    if (!again) return;
+    setError(null);
+    again();
   }, []);
 
-  const selectProject = useCallback((id: number | null) => {
+  const selectProject = useCallback(function select(id: number | null) {
     const mine = ++token.current;
+    failed.current = null;
     setProjectId(id);
     setSlots([]);
     setError(null);
@@ -42,24 +59,37 @@ export function useCascade() {
     api
       .listTasks(id)
       .then((tasks) => token.current === mine && setSlots([{ options: tasks, selectedId: null }]))
-      .catch((e) => token.current === mine && setError(toAppError(e).message))
+      .catch((e) => {
+        if (token.current !== mine) return;
+        failed.current = () => select(id);
+        setError(toAppError(e).message);
+      })
       .finally(() => token.current === mine && setLoading(false));
   }, []);
 
   const selectNode = useCallback(
     (level: number, id: number | null) => {
-      const mine = ++token.current;
+      ++token.current;
+      failed.current = null;
       setError(null);
       setSlots((prev) => prev.slice(0, level + 1).map((s, i) => (i === level ? { ...s, selectedId: id } : s)));
       if (id === null) return;
       const node = slots[level]?.options.find((n) => n.id === id);
       if (!node?.hasChildren) return;
-      setLoading(true);
-      api
-        .listSubtasks(id)
-        .then((children) => token.current === mine && setSlots((prev) => [...prev.slice(0, level + 1), { options: children, selectedId: null }]))
-        .catch((e) => token.current === mine && setError(toAppError(e).message))
-        .finally(() => token.current === mine && setLoading(false));
+      const load = () => {
+        const current = ++token.current;
+        setLoading(true);
+        api
+          .listSubtasks(id)
+          .then((children) => token.current === current && setSlots((prev) => [...prev.slice(0, level + 1), { options: children, selectedId: null }]))
+          .catch((e) => {
+            if (token.current !== current) return;
+            failed.current = load;
+            setError(toAppError(e).message);
+          })
+          .finally(() => token.current === current && setLoading(false));
+      };
+      load();
     },
     [slots],
   );
@@ -84,5 +114,5 @@ export function useCascade() {
     return { taskId: leaf.id, title: leaf.title, projectId: project.id, projectName: project.name, path: chain.map((n) => n.title) };
   }, [projects, projectId, slots]);
 
-  return { projects, projectId, levels, loading, error, task, selectProject, selectNode };
+  return { projects, projectId, levels, loading, error, task, selectProject, selectNode, retry };
 }

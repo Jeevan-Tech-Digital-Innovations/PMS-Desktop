@@ -29,6 +29,8 @@ export type TimerSnapshot = {
   breakInfo: { reasonText: string; limitSeconds: number | null; startedAt: string } | null;
   queued: number;
   online: boolean;
+  /** Signed in before, but the session could not be restored yet (no network). */
+  restoring: boolean;
 };
 export type AppInfo = {
   version: string;
@@ -55,6 +57,7 @@ export type Commands = {
   search_tasks: [{ query: string }, TaskRef[]];
   recent_tasks: [void, TaskRef[]];
   get_timer: [void, TimerSnapshot];
+  retry_connection: [void, TimerSnapshot];
   start_timer: [{ task: TaskRef }, TimerSnapshot];
   pause_timer: [void, TimerSnapshot];
   resume_timer: [void, TimerSnapshot];

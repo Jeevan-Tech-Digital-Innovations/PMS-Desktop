@@ -111,6 +111,8 @@ pub struct TimerSnapshot {
     pub break_info: Option<BreakInfoDto>,
     pub queued: usize,
     pub online: bool,
+    /// A session is stored but could not be restored yet (no network): not signed out, still trying.
+    pub restoring: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]

@@ -74,7 +74,13 @@ returns `403 error code: 1010` for library default user agents.
   running), the value is held in memory for this run only and the employee signs in again next start; the refresh token
   is never written to a file. The device id (not a secret) also gets a file copy in the data folder in that case. The
   access token is kept in memory.
-- Refresh 60 s before expiry, and once on any 401 from PMS-API (then retry the call once). If refresh returns 400/401/403, sign out.
+- Refresh 60 s before expiry, and once on any 401 from PMS-API (then retry the call once). Sign out only when Axis
+  itself rejects the refresh token (400/403 with a JSON body, or 401). HTML pages and Cloudflare blocks (captive portal,
+  proxy, firewall) and every other status keep the session and are retried.
+- If the session cannot be restored because the network is not there yet, `TimerSnapshot.restoring` is true and the
+  window shows "Waiting for connection" instead of the sign-in form. The restore is retried every 5 s.
+- While offline, the reachability of PMS-API is probed every 5 s; when it answers, the timer re-syncs, the offline
+  queue is sent at once and failed lists reload. `retry_connection` does the same on demand.
 
 ## 3. PMS-API calls used (`{API}` = `PMS_API_URL`; JSON camelCase; Bearer access token)
 
@@ -130,6 +136,7 @@ type TimerSnapshot = {
   breakInfo: { reasonText: string; limitSeconds: number | null; startedAt: string } | null;
   queued: number;                     // items waiting in the offline queue
   online: boolean;
+  restoring: boolean;                 // stored session waiting for the network (not signed out)
 };
 ```
 
@@ -146,6 +153,7 @@ type TimerSnapshot = {
 | `search_tasks` | `{ query }` | `TaskRef[]` (searches a cached index of all assigned tasks, max 30) |
 | `recent_tasks` | – | `TaskRef[]` (max 5) |
 | `get_timer` | – | `TimerSnapshot` |
+| `retry_connection` | – | `TimerSnapshot` (probe the server and re-sync now) |
 | `start_timer` | `{ task: TaskRef }` | `TimerSnapshot` (stops any running log first) |
 | `pause_timer` / `resume_timer` / `away_timer` / `stop_timer` | – | `TimerSnapshot` |
 | `list_break_reasons` | – | `BreakReason[]` |

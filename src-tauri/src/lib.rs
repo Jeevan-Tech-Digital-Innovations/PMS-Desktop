@@ -68,6 +68,7 @@ pub fn run() {
             commands::search_tasks,
             commands::recent_tasks,
             commands::get_timer,
+            commands::retry_connection,
             commands::start_timer,
             commands::pause_timer,
             commands::resume_timer,

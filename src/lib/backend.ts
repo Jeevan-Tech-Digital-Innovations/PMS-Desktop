@@ -79,6 +79,7 @@ export const api = {
   searchTasks: (query: string): Promise<TaskRef[]> => call("search_tasks", { query }),
   recentTasks: (): Promise<TaskRef[]> => call("recent_tasks"),
   getTimer: (): Promise<TimerSnapshot> => call("get_timer"),
+  retryConnection: (): Promise<TimerSnapshot> => call("retry_connection"),
   startTimer: (task: TaskRef): Promise<TimerSnapshot> => call("start_timer", { task }),
   pauseTimer: (): Promise<TimerSnapshot> => call("pause_timer"),
   resumeTimer: (): Promise<TimerSnapshot> => call("resume_timer"),

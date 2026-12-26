@@ -174,3 +174,14 @@
   color: var(--c-error-dark);
   font-size: var(--fs-md);
 }
+
+.retry {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+}

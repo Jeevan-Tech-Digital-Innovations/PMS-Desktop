@@ -237,7 +237,11 @@ impl Queue {
                     failures = failures.saturating_add(1);
                     let wait = backoff_secs(failures);
                     log::info!("offline queue: send failed ({e}); retry in {wait}s");
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    // Back off, but send at once when the connection comes back.
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                        () = api.recovered() => failures = 0,
+                    }
                 }
                 Err(e) => {
                     log::warn!("offline queue: item {} rejected ({e}); dropped", item.stem);

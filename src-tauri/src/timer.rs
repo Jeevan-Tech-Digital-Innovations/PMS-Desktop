@@ -275,6 +275,7 @@ impl TimerModel {
             }),
             queued,
             online,
+            restoring: false,
         }
     }
 }

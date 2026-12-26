@@ -150,6 +150,7 @@ const IDLE_TIMER: TimerSnapshot = {
   breakInfo: null,
   queued: 0,
   online: true,
+  restoring: false,
 };
 
 export class MockBackend implements Backend {
@@ -216,6 +217,11 @@ export class MockBackend implements Backend {
       t.todayBreakSeconds += 1;
     }
     if (!t.online) t.queued += 1;
+    this.emitTimer();
+  }
+
+  setRestoring(restoring: boolean): void {
+    this.timer.restoring = restoring;
     this.emitTimer();
   }
 
@@ -322,11 +328,13 @@ export class MockBackend implements Backend {
         if (email.startsWith("offline@")) this.fail("offline", "Can't reach PMS. Check your internet connection.");
         if (password === "wrong") this.fail("unauthorized", "Incorrect email or password.");
         this.session = this.makeSession(email.trim());
+        this.timer = { ...this.timer, restoring: false };
         this.emit("session:changed", this.session);
         return this.session;
       }
       case "sign_out":
         this.stopInternal();
+        this.timer = { ...this.timer, restoring: false };
         this.session = null;
         this.emitTimer();
         this.emit("session:changed", null);
@@ -372,6 +380,9 @@ export class MockBackend implements Backend {
       case "recent_tasks":
         return this.recents.slice(0, 5);
       case "get_timer":
+        return this.snapshot();
+      case "retry_connection":
+        this.setOnline(true);
         return this.snapshot();
       case "start_timer": {
         const { task } = a as unknown as Commands["start_timer"][0];

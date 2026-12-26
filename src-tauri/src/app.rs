@@ -26,6 +26,8 @@ use crate::types::*;
 use crate::ui::Ui;
 
 const FIRST_RUN_FILE: &str = "first-run-notice-accepted";
+/// How often the connection (or a session restore) is retried while offline.
+const RECOVERY_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Track {
@@ -64,6 +66,8 @@ pub struct Core {
     poll_now: tokio::sync::Notify,
     idle_busy: AtomicBool,
     locked: AtomicBool,
+    /// A stored session is waiting for the network (see `TimerSnapshot::restoring`).
+    restoring: AtomicBool,
     last_resume_attempt: Mutex<Option<Instant>>,
     alive: AliveFile,
     pending: Mutex<Option<Pending>>,
@@ -90,7 +94,9 @@ impl Core {
         let alive = AliveFile::new(&cfg.data_dir);
         // A record left by the previous run: the computer or the app went away without a clean stop.
         let pending = alive.load().map(|state| Pending { state, forced: false, reason: Some("turned off") });
+        let restoring = AtomicBool::new(auth.has_stored_session());
         Arc::new(Self {
+            restoring,
             settings: SettingsCache::new(cfg.timings.settings_ttl),
             cfg,
             auth,
@@ -114,7 +120,9 @@ impl Core {
     // ── Snapshots / session ─────────────────────────────────────────────────
 
     pub fn snapshot(&self) -> TimerSnapshot {
-        lock(&self.timer).snapshot(Instant::now(), self.queue.len(), self.api.is_online())
+        let mut snap = lock(&self.timer).snapshot(Instant::now(), self.queue.len(), self.api.is_online());
+        snap.restoring = self.restoring.load(Ordering::Relaxed);
+        snap
     }
 
     pub fn is_running(&self) -> bool {
@@ -260,6 +268,7 @@ impl Core {
         }
         let s = self.session().await.ok_or_else(AppError::not_signed_in)?;
         self.ui.emit(events::SESSION_CHANGED, Some(s.clone()));
+        self.restoring.store(false, Ordering::Relaxed);
         if let Some(app) = self.ui.app() {
             crate::tray::refresh(app, self);
         }
@@ -280,6 +289,7 @@ impl Core {
             log::warn!("stop before sign-out: {e}");
         }
         self.auth.sign_out().await;
+        self.restoring.store(false, Ordering::Relaxed);
         self.reset_local();
         self.ui.emit(events::SESSION_CHANGED, None::<Session>);
         self.emit_timer();
@@ -338,14 +348,33 @@ impl Core {
                 }
             };
         }
+        self.try_restore().await
+    }
+
+    /// Restore the stored session. A temporary failure (no network yet) leaves the app "restoring", which the
+    /// background poll retries; only Axis rejecting the token ends the session. Returns signed-in.
+    async fn try_restore(&self) -> bool {
         match self.auth.restore().await {
             Ok(true) => self.after_sign_in().await.is_ok(),
-            Ok(false) => false,
+            Ok(false) => {
+                self.restoring.store(false, Ordering::Relaxed);
+                false
+            }
             Err(e) => {
-                log::warn!("session restore failed: {e}");
+                log::info!("session restore failed: {e}");
+                self.restoring.store(e.is_retryable(), Ordering::Relaxed);
                 false
             }
         }
+    }
+
+    /// The "Retry" button: check the connection now instead of waiting for the next background attempt.
+    pub async fn retry_connection(&self) -> TimerSnapshot {
+        if !self.api.is_online() {
+            self.api.probe().await;
+        }
+        self.poll().await;
+        self.emit_timer()
     }
 
     // ── Catalogue commands ──────────────────────────────────────────────────
@@ -1001,8 +1030,10 @@ impl Core {
     /// 30 s poll: adopt timers started/changed on the web, stop when the server has none, re-sync totals.
     pub async fn poll(&self) {
         if !self.auth.is_signed_in() {
-            if self.auth.has_stored_session() && self.auth.restore().await.is_ok() && self.auth.is_signed_in() {
-                let _ = self.after_sign_in().await;
+            if self.auth.has_stored_session() {
+                self.try_restore().await;
+            } else {
+                self.restoring.store(false, Ordering::Relaxed);
             }
             return;
         }
@@ -1132,8 +1163,19 @@ impl Core {
 
         let c = self.clone();
         tauri::async_runtime::spawn(async move {
+            let step = RECOVERY_POLL.min(c.cfg.timings.active_poll);
+            let mut last_poll = Instant::now();
             loop {
-                let _ = tokio::time::timeout(c.cfg.timings.active_poll, c.poll_now.notified()).await;
+                let asked = tokio::time::timeout(step, c.poll_now.notified()).await.is_ok();
+                // Offline: probe every few seconds (without holding `op`) and re-sync as soon as it answers.
+                if !c.api.is_online() {
+                    if !c.api.probe().await {
+                        continue;
+                    }
+                } else if !asked && !c.restoring.load(Ordering::Relaxed) && last_poll.elapsed() < c.cfg.timings.active_poll {
+                    continue;
+                }
+                last_poll = Instant::now();
                 c.poll().await;
             }
         });
@@ -1219,7 +1261,7 @@ impl Core {
         let t = self.cfg.timings;
         let mut iv = tokio::time::interval(Duration::from_secs(1));
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_emitted: Option<(TimerState, bool, usize)> = None;
+        let mut last_emitted: Option<(TimerState, bool, usize, bool)> = None;
         let mut last_app_poll = Instant::now() - t.app_poll;
         let mut last_sample = Instant::now();
         let mut last_flush = Instant::now();
@@ -1228,7 +1270,7 @@ impl Core {
             iv.tick().await;
             let now = Instant::now();
             let snap = self.snapshot();
-            let key = (snap.state, snap.online, snap.queued);
+            let key = (snap.state, snap.online, snap.queued, snap.restoring);
             if snap.state != TimerState::Stopped || last_emitted != Some(key) {
                 self.ui.emit(events::TIMER_CHANGED, snap.clone());
                 last_emitted = Some(key);

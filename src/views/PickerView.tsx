@@ -30,7 +30,7 @@ export function PickerView({ session }: { session: Session }) {
             <Icon name="arrowLeft" size={14} /> Back to timer
           </button>
         )}
-        <TaskPicker onSelect={onSelect} onStartRecent={(t) => void store.startTask(t)} disabled={busy} />
+        <TaskPicker onSelect={onSelect} onStartRecent={(t) => void store.startTask(t)} disabled={busy} online={online} />
       </main>
       <footer className={styles.footer}>
         {selected ? (
