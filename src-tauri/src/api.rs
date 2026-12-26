@@ -501,6 +501,55 @@ mod tests {
         drop(l);
     }
 
+    fn closed_base() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        format!("http://{addr}/api/v1")
+    }
+
+    #[tokio::test]
+    async fn any_http_answer_means_the_network_is_back() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/api/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let api = test_api(base);
+        api.set_online(false);
+        assert!(api.probe().await);
+        assert!(api.is_online());
+    }
+
+    #[tokio::test]
+    async fn probe_stays_offline_without_network() {
+        let api = test_api(closed_base());
+        api.set_online(false);
+        assert!(!api.probe().await);
+        assert!(!api.is_online());
+    }
+
+    #[tokio::test]
+    async fn waiters_wake_when_the_connection_returns() {
+        let api = Arc::new(test_api(closed_base()));
+        let waiter = {
+            let api = api.clone();
+            tokio::spawn(async move { api.recovered().await })
+        };
+        // Let the waiter register before the connection changes.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        api.set_online(false);
+        api.set_online(true);
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("woken").expect("task ok");
+    }
+
     #[test]
     fn parses_time_log() {
         let v = json!({"id": 9, "taskId": 3, "taskName": "T", "projectId": 1, "startTime": "2026-11-14T10:00:00",

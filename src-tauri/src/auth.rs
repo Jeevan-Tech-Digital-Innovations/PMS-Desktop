@@ -528,6 +528,104 @@ mod tests {
         assert!(!is_session_rejected(503, ""));
     }
 
+    /// One-shot stub of Axis: answers the next request with `status` and `body`.
+    fn serve_once(status: u16, content_type: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = c.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An address where nothing listens (the connection is refused): an offline PC.
+    fn closed_port() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        format!("http://{addr}")
+    }
+
+    fn signed_in(base: String) -> Auth {
+        let auth = Auth::new(reqwest::Client::new(), base, Arc::new(MemoryStore::default()));
+        auth.apply(AuthResponse {
+            access_token: "a1".into(),
+            refresh_token: Some("r1".into()),
+            expires_in: Some(900),
+            active_tenant_id: None,
+            user: None,
+            memberships: None,
+        })
+        .unwrap();
+        auth
+    }
+
+    async fn refresh_now(auth: &Auth) -> AppResult<()> {
+        let generation = auth.generation.load(Ordering::SeqCst);
+        auth.refresh(generation).await
+    }
+
+    #[tokio::test]
+    async fn captive_portal_answer_keeps_the_session() {
+        let auth = signed_in(serve_once(403, "text/html", "<html><body>Sign in to Wi-Fi</body></html>"));
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert!(err.is_retryable(), "{err}");
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn cloudflare_block_keeps_the_session() {
+        let auth = signed_in(serve_once(403, "text/plain", "error code: 1010"));
+        assert!(refresh_now(&auth).await.is_err());
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn axis_outage_keeps_the_session() {
+        let auth = signed_in(serve_once(503, "text/plain", "Service Unavailable"));
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert!(err.is_retryable());
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn no_network_keeps_the_session() {
+        let auth = signed_in(closed_port());
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Offline);
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn axis_rejecting_the_token_signs_out() {
+        let auth = signed_in(serve_once(401, "application/json", r#"{"message":"Refresh token revoked"}"#));
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Unauthorized);
+        assert!(!auth.is_signed_in());
+        assert!(!auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn restore_without_network_is_retryable_not_a_sign_out() {
+        let auth = signed_in(closed_port());
+        let err = auth.restore().await.unwrap_err();
+        assert!(err.is_retryable());
+        assert!(auth.has_stored_session(), "the stored session must survive a failed restore");
+    }
+
     #[test]
     fn numeric_ids_become_strings() {
         let m: Membership = serde_json::from_str(r#"{"tenant_id": 42}"#).unwrap();

@@ -328,11 +328,13 @@ export class MockBackend implements Backend {
         if (email.startsWith("offline@")) this.fail("offline", "Can't reach PMS. Check your internet connection.");
         if (password === "wrong") this.fail("unauthorized", "Incorrect email or password.");
         this.session = this.makeSession(email.trim());
+        this.timer = { ...this.timer, restoring: false };
         this.emit("session:changed", this.session);
         return this.session;
       }
       case "sign_out":
         this.stopInternal();
+        this.timer = { ...this.timer, restoring: false };
         this.session = null;
         this.emitTimer();
         this.emit("session:changed", null);
