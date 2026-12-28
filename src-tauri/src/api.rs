@@ -292,8 +292,14 @@ impl Api {
 
     /// Partial update: PMS-API leaves every field that is not sent unchanged. It also starts (`inprogress`) or ends
     /// (see `TaskStatus::stops_timer`) the user's time log.
-    pub async fn set_task_status(&self, task_id: i64, status: &str) -> AppResult<()> {
-        self.put(&format!("/tasks/{task_id}"), Some(json!({ "status": status }))).await.map(|_| ())
+    /// On a shared task, `for_user` names whose status changes (the API changes only that person's); `None` leaves
+    /// the body as `{status}`.
+    pub async fn set_task_status(&self, task_id: i64, status: &str, for_user: Option<&str>) -> AppResult<()> {
+        let body = match for_user {
+            Some(user) => json!({ "status": status, "statusUserId": user }),
+            None => json!({ "status": status }),
+        };
+        self.put(&format!("/tasks/{task_id}"), Some(body)).await.map(|_| ())
     }
 
     // ── Notifications (optional reads) ──

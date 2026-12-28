@@ -430,18 +430,25 @@ impl Core {
 
     /// The task's status now, and what this person may change it to.
     pub async fn task_status(&self, task_id: i64) -> AppResult<TaskStatusInfo> {
-        let (current, next) = self.load_task_status(task_id).await?;
+        let (current, next, _) = self.load_task_status(task_id).await?;
         Ok(task_status::info(current, &next))
     }
 
-    async fn load_task_status(&self, task_id: i64) -> AppResult<(TaskStatus, Vec<TaskStatus>)> {
+    /// The status, what may be chosen next, and whether the task is shared (its status is then per person).
+    async fn load_task_status(&self, task_id: i64) -> AppResult<(TaskStatus, Vec<TaskStatus>, bool)> {
         self.require_signed_in()?;
         let me = self.ensure_me().await;
         let admin = self.auth.identity().is_some_and(|i| task_status::is_admin_role(&i.pms_role));
         let task = self.api.task(task_id).await?;
         let current = TaskStatus::from_server(task.get("status").and_then(|s| s.as_str()));
         let assigned = catalog::is_assigned(&task, &me);
-        let mut next = task_status::next_statuses(current, admin, assigned, None);
+        let creator = task.get("createdBy").and_then(|c| c.as_str()).is_some_and(|c| me.contains(&c.to_lowercase()));
+        let shared = task.get("assigneeStatuses").and_then(|a| a.as_array()).is_some_and(|a| !a.is_empty());
+        // On a shared task the status is this person's own, so only an assignee can change it.
+        if shared && !assigned {
+            return Ok((current, Vec::new(), shared));
+        }
+        let mut next = task_status::next_statuses(current, admin, assigned, creator, None);
         // Only "In Progress" depends on the project, so only then is the project looked up.
         if next.contains(&TaskStatus::InProgress) {
             let project_id = task.get("projectId").and_then(|p| p.as_i64());
@@ -452,9 +459,9 @@ impl Core {
                 .iter()
                 .find(|p| project_id.is_some() && p.get("id").and_then(|i| i.as_i64()) == project_id)
                 .and_then(|p| p.get("status").and_then(|s| s.as_str()).map(task_status::project_started));
-            next = task_status::next_statuses(current, admin, assigned, started);
+            next = task_status::next_statuses(current, admin, assigned, creator, started);
         }
-        Ok((current, next))
+        Ok((current, next, shared))
     }
 
     /// Change a task's status and keep the timer in step with what PMS-API does to it: "In Progress" starts the
@@ -462,7 +469,7 @@ impl Core {
     pub async fn set_task_status(&self, task: TaskRef, status: &str) -> AppResult<TaskStatusInfo> {
         let target = TaskStatus::from_key(status).ok_or_else(|| AppError::validation("Unknown task status."))?;
         let task_id = task.task_id;
-        let (current, next) = self.load_task_status(task_id).await?;
+        let (current, next, shared) = self.load_task_status(task_id).await?;
         if current == target {
             return Ok(task_status::info(current, &next));
         }
@@ -481,7 +488,9 @@ impl Core {
                     target.label()
                 )));
             }
-            self.api.set_task_status(task_id, target.key()).await?;
+            // Shared task: only the signed-in person's own status changes, so the API is told whose it is.
+            let for_user = shared.then(|| self.auth.identity().map(|i| i.user.id)).flatten();
+            self.api.set_task_status(task_id, target.key(), for_user.as_deref()).await?;
             if target.stops_timer()
                 && running == Some(task_id)
                 && let Err(e) = self.stop_locked(true, None).await
@@ -1720,5 +1729,64 @@ mod tests {
             assert!(core.new_alerts().await.is_err());
             assert!(core.auth.is_signed_in() && core.api.is_online() && core.is_running(), "{code}");
         }
+    }
+
+    /// Task 5 as the stub reports it, with the given members, creator, status and per-person statuses.
+    fn task_json(status: &str, members: &[&str], created_by: &str, shared: &[(&str, &str)]) -> Value {
+        json!({
+            "id": 5, "projectId": 1, "status": status, "members": members, "createdBy": created_by,
+            "assigneeStatuses": shared.iter().map(|(u, s)| json!({"userId": u, "status": s})).collect::<Vec<_>>(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_creator_who_is_not_a_manager_can_complete_and_reopen() {
+        let doc = Arc::new(Mutex::new(task_json("review", &["u9"], "u1", &[])));
+        let t = doc.clone();
+        let (base, seen) = serve(move |line, body| match line {
+            "PUT /tasks/5" => {
+                let status = serde_json::from_str::<Value>(body).unwrap()["status"].as_str().unwrap().to_string();
+                t.lock().unwrap()["status"] = json!(status);
+                (200, json!({"id": 5}))
+            }
+            "GET /tasks/5" => (200, doc.lock().unwrap().clone()),
+            "GET /employees/me" => (200, json!({"data": {"id": "u1"}})),
+            _ => (200, json!([])),
+        });
+        let core = core(base, "member", None);
+        let info = core.set_task_status(task(5), "completed").await.unwrap();
+        assert_eq!(info.status, "completed");
+        assert_eq!(calls(&seen), vec![r#"PUT /tasks/5 {"status":"completed"}"#], "no statusUserId on a plain task");
+    }
+
+    #[tokio::test]
+    async fn on_a_shared_task_only_the_signed_in_assignee_changes_their_own_status() {
+        let (base, seen) = serve(|line, _| match line {
+            "PUT /tasks/5" => (200, json!({"id": 5})),
+            "GET /tasks/5" => (200, task_json("inprogress", &["u1", "u2"], "u9", &[("u1", "inprogress"), ("u2", "review")])),
+            "GET /employees/me" => (200, json!({"data": {"id": "u1"}})),
+            _ => (200, json!([])),
+        });
+        let core = core(base, "member", None);
+        let (_, next, shared) = core.load_task_status(5).await.unwrap();
+        assert!(shared);
+        assert_eq!(next, vec![task_status::TaskStatus::Review]);
+        core.set_task_status(task(5), "review").await.unwrap();
+        assert_eq!(calls(&seen), vec![r#"PUT /tasks/5 {"status":"review","statusUserId":"u1"}"#]);
+    }
+
+    #[tokio::test]
+    async fn a_shared_task_offers_nothing_to_someone_who_is_not_on_it() {
+        let (base, seen) = serve(|line, _| match line {
+            "GET /tasks/5" => (200, task_json("review", &["u2", "u3"], "u9", &[("u2", "review"), ("u3", "review")])),
+            "GET /employees/me" => (200, json!({"data": {"id": "u1"}})),
+            _ => (200, json!([])),
+        });
+        let core = core(base, "admin", None);
+        let (_, next, shared) = core.load_task_status(5).await.unwrap();
+        assert!(shared && next.is_empty(), "an admin cannot change everyone's status from here");
+        let e = core.set_task_status(task(5), "completed").await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Validation);
+        assert!(calls(&seen).is_empty(), "nothing was sent");
     }
 }

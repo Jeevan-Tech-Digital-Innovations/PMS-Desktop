@@ -49,7 +49,7 @@ impl AppError {
         let msg = extract_message(body);
         match status {
             401 => Self::unauthorized(msg.unwrap_or_else(|| "Your session has expired. Please sign in again.".into())),
-            403 => Self::server(msg.unwrap_or_else(|| "You don't have access to this.".into())),
+            403 => Self::validation(msg.unwrap_or_else(|| "You don't have permission to change this.".into())),
             409 => Self::busy(msg.unwrap_or_else(|| "Another change is in progress.".into())),
             400 | 404 | 422 => Self::validation(msg.unwrap_or_else(|| format!("Request rejected ({status})."))),
             _ => Self::server(msg.unwrap_or_else(|| format!("Server error ({status}). Please try again."))),
@@ -103,6 +103,7 @@ mod tests {
     fn maps_statuses() {
         assert_eq!(AppError::from_status(401, "").code, ErrorCode::Unauthorized);
         assert_eq!(AppError::from_status(400, r#"{"message":"bad"}"#).message, "bad");
+        assert_eq!(AppError::from_status(403, "").code, ErrorCode::Validation);
         assert_eq!(AppError::from_status(503, "error code: 1010").code, ErrorCode::Server);
         assert!(AppError::from_status(502, "").is_retryable());
         assert!(!AppError::from_status(404, "").is_retryable());

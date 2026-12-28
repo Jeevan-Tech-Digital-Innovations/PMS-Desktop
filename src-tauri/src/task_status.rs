@@ -85,18 +85,32 @@ pub fn project_started(status: &str) -> bool {
     matches!(status.trim().to_lowercase().replace('_', " ").as_str(), "in progress" | "completed")
 }
 
-/// What `current` may change to. `started`: `None` when the project's status is unknown.
-pub fn next_statuses(current: TaskStatus, admin: bool, assigned: bool, started: Option<bool>) -> Vec<TaskStatus> {
+/// What `current` may change to. `creator`: the person created the task, which lets a member also complete it and
+/// reopen it (agreed with the PMS-API team). `started`: `None` when the project's status is unknown.
+pub fn next_statuses(current: TaskStatus, admin: bool, assigned: bool, creator: bool, started: Option<bool>) -> Vec<TaskStatus> {
     use TaskStatus::*;
-    let all: &[TaskStatus] = match (admin, current) {
-        (_, Archived) => &[],
-        (true, _) => &[InProgress, Review, Completed, OnHold, OpenTask],
-        (false, _) if !assigned => &[],
-        (false, OpenTask | Reassigned) => &[InProgress],
-        (false, InProgress) => &[Review],
-        (false, _) => &[],
+    if current == Archived {
+        return Vec::new();
+    }
+    let mut all: Vec<TaskStatus> = if admin {
+        vec![InProgress, Review, Completed, OnHold, OpenTask]
+    } else if assigned {
+        match current {
+            OpenTask | Reassigned => vec![InProgress],
+            InProgress => vec![Review],
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
-    all.iter().copied().filter(|s| *s != current && !(*s == InProgress && started == Some(false))).collect()
+    if creator && !admin {
+        for s in [Completed, OpenTask] {
+            if !all.contains(&s) {
+                all.push(s);
+            }
+        }
+    }
+    all.into_iter().filter(|s| *s != current && !(*s == InProgress && started == Some(false))).collect()
 }
 
 pub fn info(current: TaskStatus, options: &[TaskStatus]) -> TaskStatusInfo {
@@ -127,24 +141,33 @@ mod tests {
 
     #[test]
     fn members_start_and_submit_only() {
-        assert_eq!(next_statuses(OpenTask, false, true, Some(true)), vec![InProgress]);
-        assert_eq!(next_statuses(Reassigned, false, true, None), vec![InProgress]);
-        assert_eq!(next_statuses(InProgress, false, true, Some(true)), vec![Review]);
-        assert!(next_statuses(Review, false, true, Some(true)).is_empty());
-        assert!(next_statuses(Completed, false, true, Some(true)).is_empty());
-        assert!(next_statuses(InProgress, false, false, Some(true)).is_empty(), "not assigned to them");
+        assert_eq!(next_statuses(OpenTask, false, true, false, Some(true)), vec![InProgress]);
+        assert_eq!(next_statuses(Reassigned, false, true, false, None), vec![InProgress]);
+        assert_eq!(next_statuses(InProgress, false, true, false, Some(true)), vec![Review]);
+        assert!(next_statuses(Review, false, true, false, Some(true)).is_empty());
+        assert!(next_statuses(Completed, false, true, false, Some(true)).is_empty());
+        assert!(next_statuses(InProgress, false, false, false, Some(true)).is_empty(), "not assigned to them");
+    }
+
+    #[test]
+    fn the_creator_completes_and_reopens() {
+        assert_eq!(next_statuses(Review, false, false, true, None), vec![Completed, OpenTask]);
+        assert_eq!(next_statuses(Completed, false, false, true, None), vec![OpenTask]);
+        assert_eq!(next_statuses(InProgress, false, true, true, Some(true)), vec![Review, Completed, OpenTask]);
+        assert!(next_statuses(Review, false, false, false, None).is_empty(), "not the creator");
+        assert!(next_statuses(Archived, false, true, true, None).is_empty());
     }
 
     #[test]
     fn admins_manage_every_task() {
-        assert_eq!(next_statuses(Review, true, false, Some(true)), vec![InProgress, Completed, OnHold, OpenTask]);
-        assert!(next_statuses(Archived, true, true, Some(true)).is_empty());
+        assert_eq!(next_statuses(Review, true, false, false, Some(true)), vec![InProgress, Completed, OnHold, OpenTask]);
+        assert!(next_statuses(Archived, true, true, false, Some(true)).is_empty());
     }
 
     #[test]
     fn a_project_that_has_not_started_blocks_in_progress() {
-        assert!(next_statuses(OpenTask, false, true, Some(false)).is_empty());
-        assert!(!next_statuses(Review, true, true, Some(false)).contains(&InProgress));
+        assert!(next_statuses(OpenTask, false, true, false, Some(false)).is_empty());
+        assert!(!next_statuses(Review, true, true, false, Some(false)).contains(&InProgress));
         assert!(project_started("In Progress") && project_started("IN_PROGRESS") && project_started("completed"));
         assert!(!project_started("Not Started") && !project_started(""));
     }

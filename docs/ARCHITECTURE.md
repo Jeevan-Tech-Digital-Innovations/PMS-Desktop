@@ -177,8 +177,10 @@ screen shows a one-time dismissible notice (UI-only flag in `localStorage`): "Fo
 
 **Task status** (`task_status.rs`, the rules of PMS web; PMS-API does not check them). Members: Open Task / Re-assigned →
 In Progress → Review, on their own tasks. Admins, managers, leads and PMs (`roles.pms` from Axis): any of In Progress,
-Review, Completed, On Hold, Open Task. Re-assign needs a reason and an assignee: web only. In Progress needs a started
-project. `PUT /tasks/{id}` with only `{status}` also changes the server's time log: In Progress starts it (we call
+Review, Completed, On Hold, Open Task. The task's creator who is not one of those may also Completed and Open Task (agreed
+with the PMS-API team, 2026-12-28). Re-assign needs a reason and an assignee: web only. In Progress needs a started
+project. On a shared task (several assignees) the change is to the signed-in person's own status only, sent as
+`{status, statusUserId}`; someone who is not an assignee gets no options there. A refused change (403) is shown as its message. `PUT /tasks/{id}` with only `{status}` also changes the server's time log: In Progress starts it (we call
 `start` instead, which sets the status), Completed / On Hold / Open Task end **every** open log of the user, so these are
 refused (`busy`) while the timer runs on another task, and stop the local timer when it runs on this one. Review leaves
 the timer running.
