@@ -57,7 +57,7 @@ describe("network recovery", () => {
     down = false;
     act(() => mock.setOnline(true));
 
-    expect(await screen.findByRole("option", { name: /Internal Operations/ })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "Acme Pvt Ltd" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
@@ -65,6 +65,7 @@ describe("network recovery", () => {
 describe("picker to timer", () => {
   it("starts a task from the cascade and renders the snapshot", async () => {
     const { user } = setupApp({ signedIn: true });
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Client" }), await screen.findByRole("option", { name: "No client" }));
     await user.selectOptions(await screen.findByRole("combobox", { name: "Project" }), await screen.findByRole("option", { name: /Internal Operations/ }));
     await user.selectOptions(await screen.findByRole("combobox", { name: "Task" }), "Team meeting");
     await user.click(screen.getByRole("button", { name: "Start" }));

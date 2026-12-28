@@ -82,6 +82,7 @@ pub fn parse_project(v: &Value) -> Option<Project> {
         id: id_of(v, &["id", "projectId"])?,
         name: str_of(v, &["name", "projectName"]).unwrap_or("Untitled project").to_string(),
         client_name: str_of(v, &["clientName", "clientCompanyName"]).map(str::to_string),
+        client_id: id_of(v, &["clientCompanyId"]),
     })
 }
 
@@ -247,7 +248,7 @@ mod tests {
 
     #[test]
     fn flatten_and_search() {
-        let p = Project { id: 7, name: "Website".into(), client_name: None };
+        let p = Project { id: 7, name: "Website".into(), client_name: None, client_id: None };
         let mut idx = Vec::new();
         flatten(&p, &tree(), &me(), &mut idx);
         let ids: Vec<i64> = idx.iter().map(|t| t.task_id).collect();
@@ -286,8 +287,10 @@ mod tests {
 
     #[test]
     fn projects_parse() {
-        let p = parse_project(&json!({"id": 3, "name": "X", "clientCompanyName": "Acme"})).unwrap();
+        let p = parse_project(&json!({"id": 3, "name": "X", "clientCompanyName": "Acme", "clientCompanyId": 12})).unwrap();
         assert_eq!(p.client_name.as_deref(), Some("Acme"));
+        assert_eq!(p.client_id, Some(12));
+        assert_eq!(parse_project(&json!({"id": 4, "clientCompanyId": null})).unwrap().client_id, None);
         assert!(parse_project(&json!({"name": "no id"})).is_none());
     }
 }

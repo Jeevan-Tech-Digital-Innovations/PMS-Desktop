@@ -275,6 +275,17 @@ impl Api {
         Ok(self.get(&format!("/tasks/{task_id}/subtasks")).await?.map(as_list).unwrap_or_default())
     }
 
+    /// One task (with `status`, `projectId` and its assignees).
+    pub async fn task(&self, task_id: i64) -> AppResult<Value> {
+        self.get(&format!("/tasks/{task_id}")).await?.map(unwrap_data).ok_or_else(|| AppError::server("Empty task response."))
+    }
+
+    /// Partial update: PMS-API leaves every field that is not sent unchanged. It also starts (`inprogress`) or ends
+    /// (see `TaskStatus::stops_timer`) the user's time log.
+    pub async fn set_task_status(&self, task_id: i64, status: &str) -> AppResult<()> {
+        self.put(&format!("/tasks/{task_id}"), Some(json!({ "status": status }))).await.map(|_| ())
+    }
+
     // ── Time logs ──
 
     pub async fn start(&self, task_id: i64) -> AppResult<TimeLog> {

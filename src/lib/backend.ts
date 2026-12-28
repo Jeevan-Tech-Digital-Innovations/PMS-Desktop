@@ -12,6 +12,8 @@ import type {
   Session,
   TaskNode,
   TaskRef,
+  TaskStatusInfo,
+  TaskStatusKey,
   TimerSnapshot,
 } from "./types";
 
@@ -78,6 +80,8 @@ export const api = {
   listSubtasks: (taskId: number): Promise<TaskNode[]> => call("list_subtasks", { taskId }),
   searchTasks: (query: string): Promise<TaskRef[]> => call("search_tasks", { query }),
   recentTasks: (): Promise<TaskRef[]> => call("recent_tasks"),
+  getTaskStatus: (taskId: number): Promise<TaskStatusInfo> => call("get_task_status", { taskId }),
+  setTaskStatus: (task: TaskRef, status: TaskStatusKey): Promise<TaskStatusInfo> => call("set_task_status", { task, status }),
   getTimer: (): Promise<TimerSnapshot> => call("get_timer"),
   retryConnection: (): Promise<TimerSnapshot> => call("retry_connection"),
   startTimer: (task: TaskRef): Promise<TimerSnapshot> => call("start_timer", { task }),

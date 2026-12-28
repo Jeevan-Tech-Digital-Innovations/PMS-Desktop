@@ -62,6 +62,16 @@ pub async fn recent_tasks(core: CoreState<'_>) -> AppResult<Vec<TaskRef>> {
 }
 
 #[tauri::command]
+pub async fn get_task_status(core: CoreState<'_>, task_id: i64) -> AppResult<TaskStatusInfo> {
+    core.task_status(task_id).await
+}
+
+#[tauri::command]
+pub async fn set_task_status(core: CoreState<'_>, task: TaskRef, status: String) -> AppResult<TaskStatusInfo> {
+    core.set_task_status(task, &status).await
+}
+
+#[tauri::command]
 pub async fn get_timer(core: CoreState<'_>) -> AppResult<TimerSnapshot> {
     Ok(core.snapshot())
 }

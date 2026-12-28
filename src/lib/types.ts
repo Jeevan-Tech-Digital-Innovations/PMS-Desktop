@@ -11,7 +11,10 @@ export type Session = {
   trackingMode: "visible" | "silent";
   firstRunNoticeAccepted: boolean;
 };
-export type Project = { id: number; name: string; clientName?: string };
+export type Project = { id: number; name: string; clientName?: string; clientId?: number };
+export type TaskStatusKey = "opentask" | "inprogress" | "review" | "completed" | "onhold" | "re-assigned" | "archived";
+/** `options`: what this person may change the status to (empty: nothing). */
+export type TaskStatusInfo = { status: TaskStatusKey; label: string; options: { status: TaskStatusKey; label: string }[] };
 export type TaskNode = { id: number; title: string; status?: string; hasChildren: boolean };
 /** `path` = breadcrumb titles. */
 export type TaskRef = { taskId: number; title: string; projectId: number; projectName: string; path: string[] };
@@ -56,6 +59,8 @@ export type Commands = {
   list_subtasks: [{ taskId: number }, TaskNode[]];
   search_tasks: [{ query: string }, TaskRef[]];
   recent_tasks: [void, TaskRef[]];
+  get_task_status: [{ taskId: number }, TaskStatusInfo];
+  set_task_status: [{ task: TaskRef; status: TaskStatusKey }, TaskStatusInfo];
   get_timer: [void, TimerSnapshot];
   retry_connection: [void, TimerSnapshot];
   start_timer: [{ task: TaskRef }, TimerSnapshot];

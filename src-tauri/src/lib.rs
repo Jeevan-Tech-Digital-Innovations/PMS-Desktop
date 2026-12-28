@@ -14,6 +14,7 @@ pub mod e2e;
 #[cfg(debug_assertions)]
 pub mod selftest;
 pub mod settings;
+pub mod task_status;
 pub mod time;
 pub mod timer;
 pub mod tracker;
@@ -67,6 +68,8 @@ pub fn run() {
             commands::list_subtasks,
             commands::search_tasks,
             commands::recent_tasks,
+            commands::get_task_status,
+            commands::set_task_status,
             commands::get_timer,
             commands::retry_connection,
             commands::start_timer,

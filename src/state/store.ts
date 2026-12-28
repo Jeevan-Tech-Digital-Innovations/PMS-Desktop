@@ -1,5 +1,5 @@
 import { api, on, toAppError } from "../lib/backend";
-import type { AppError, AppInfo, IdleNoteMode, Session, TaskRef, TimerSnapshot, ToastKind } from "../lib/types";
+import type { AppError, AppInfo, IdleNoteMode, Session, TaskRef, TaskStatusInfo, TaskStatusKey, TimerSnapshot, ToastKind } from "../lib/types";
 
 export const TOAST_MS = 3000;
 const MAX_TOASTS = 3;
@@ -233,6 +233,19 @@ export class AppStore {
   stop = () => this.timerCommand(() => api.stopTimer());
   startBreak = (reasonId: string) => this.timerCommand(() => api.startBreak(reasonId));
   endBreak = () => this.timerCommand(() => api.endBreak());
+
+  /** The timer may start or stop with the status; that arrives as `timer:changed`. */
+  async setTaskStatus(task: TaskRef, status: TaskStatusKey): Promise<Result<TaskStatusInfo>> {
+    const res = await this.guarded(() => api.setTaskStatus(task, status));
+    if (!res.ok) return res;
+    const { timer } = this.state;
+    if (status === "inprogress") this.set({ pickerOpen: false });
+    if (res.value.status !== "review") this.pushToast("success", `Task status: ${res.value.label}`);
+    else if (timer.state !== "stopped" && timer.task?.taskId === task.taskId)
+      this.pushToast("success", "Submitted for review. Your timer is still running.");
+    else this.pushToast("success", "Submitted for review");
+    return res;
+  }
 
   async submitIdleNote(text: string): Promise<Result> {
     const res = await this.guarded(() => api.submitIdleNote(text));

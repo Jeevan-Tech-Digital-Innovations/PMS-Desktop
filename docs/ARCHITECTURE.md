@@ -122,7 +122,8 @@ type Company   = { tenantId: string; name: string; status: string };
 type Session   = { user: { id: string; email: string; displayName: string; avatarUrl?: string };
                    companies: Company[]; activeTenantId: string;
                    trackingMode: "visible" | "silent"; firstRunNoticeAccepted: boolean };
-type Project   = { id: number; name: string; clientName?: string };
+type Project   = { id: number; name: string; clientName?: string; clientId?: number };
+type TaskStatusInfo = { status: TaskStatusKey; label: string; options: { status: TaskStatusKey; label: string }[] };
 type TaskNode  = { id: number; title: string; status?: string; hasChildren: boolean };
 type TaskRef   = { taskId: number; title: string; projectId: number; projectName: string; path: string[] }; // path = breadcrumb titles
 type BreakReason = { id: string; reasonText: string; durationLimitMinutes?: number };
@@ -152,6 +153,8 @@ type TimerSnapshot = {
 | `list_subtasks` | `{ taskId }` | `TaskNode[]` |
 | `search_tasks` | `{ query }` | `TaskRef[]` (searches a cached index of all assigned tasks, max 30) |
 | `recent_tasks` | – | `TaskRef[]` (max 5) |
+| `get_task_status` | `{ taskId }` | `TaskStatusInfo` |
+| `set_task_status` | `{ task: TaskRef, status }` | `TaskStatusInfo` (see "Task status" below) |
 | `get_timer` | – | `TimerSnapshot` |
 | `retry_connection` | – | `TimerSnapshot` (probe the server and re-sync now) |
 | `start_timer` | `{ task: TaskRef }` | `TimerSnapshot` (stops any running log first) |
@@ -167,6 +170,17 @@ type TimerSnapshot = {
 `linuxSession` comes from `XDG_SESSION_TYPE`, else `WAYLAND_DISPLAY` / `DISPLAY`; `null` on Windows. On `"wayland"` the
 screen shows a one-time dismissible notice (UI-only flag in `localStorage`): "For full tracking on Ubuntu, choose
 “Ubuntu on Xorg” at the login screen (gear icon)."
+
+**Client drop-down.** The picker goes Client → Project → Task → Sub-task. Clients come from the assigned projects
+(`clientCompanyId`, else the client's name); projects without one are under "No client". A single client is preselected.
+
+**Task status** (`task_status.rs`, the rules of PMS web; PMS-API does not check them). Members: Open Task / Re-assigned →
+In Progress → Review, on their own tasks. Admins, managers, leads and PMs (`roles.pms` from Axis): any of In Progress,
+Review, Completed, On Hold, Open Task. Re-assign needs a reason and an assignee: web only. In Progress needs a started
+project. `PUT /tasks/{id}` with only `{status}` also changes the server's time log: In Progress starts it (we call
+`start` instead, which sets the status), Completed / On Hold / Open Task end **every** open log of the user, so these are
+refused (`busy`) while the timer runs on another task, and stop the local timer when it runs on this one. Review leaves
+the timer running.
 
 ## 5. Events (`listen`)
 

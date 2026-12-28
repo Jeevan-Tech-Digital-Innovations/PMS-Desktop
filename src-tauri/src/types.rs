@@ -45,6 +45,22 @@ pub struct Project {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TaskStatusOption {
+    pub status: String,
+    pub label: String,
+}
+
+/// A task's status and what this person may change it to (empty: nothing).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TaskStatusInfo {
+    pub status: String,
+    pub label: String,
+    pub options: Vec<TaskStatusOption>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -182,7 +198,7 @@ mod tests {
 
     #[test]
     fn contract_field_names() {
-        let p = Project { id: 1, name: "P".into(), client_name: None };
+        let p = Project { id: 1, name: "P".into(), client_name: None, client_id: None };
         assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"id":1,"name":"P"}"#);
         let t: TaskRef = serde_json::from_str(
             r#"{"taskId":5,"title":"T","projectId":1,"projectName":"P","path":["A","T"]}"#,

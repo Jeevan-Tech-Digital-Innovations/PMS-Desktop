@@ -3,17 +3,34 @@ import { api, toAppError } from "../../lib/backend";
 import type { Project, TaskNode, TaskRef } from "../../lib/types";
 
 export type Level = { label: string; options: TaskNode[]; selectedId: number | null };
+export type Client = { key: string; name: string };
 type Slot = { options: TaskNode[]; selectedId: number | null };
 
 const LABELS = ["Task", "Sub-task", "Sub-sub-task"];
 export const levelLabel = (i: number): string => LABELS[Math.min(i, LABELS.length - 1)];
 
+const NO_CLIENT: Client = { key: "none", name: "No client" };
+
+/** The id when PMS has one, else the name (older projects only carry the client's name). */
+const clientOf = (p: Project): Client => {
+  const name = p.clientName?.trim();
+  if (p.clientId !== undefined) return { key: `id:${p.clientId}`, name: name || `Client ${p.clientId}` };
+  return name ? { key: `name:${name.toLowerCase()}`, name } : NO_CLIENT;
+};
+
+/** Clients of the assigned projects, by name; projects without a client come last. */
+export function clientsOf(projects: Project[]): Client[] {
+  const byKey = new Map(projects.map((p) => [clientOf(p).key, clientOf(p)]));
+  return [...byKey.values()].sort((a, b) => Number(a === NO_CLIENT) - Number(b === NO_CLIENT) || a.name.localeCompare(b.name));
+}
+
 /**
- * Project -> Task -> Sub-task -> Sub-sub-task. A level appears only when the node selected
+ * Client -> Project -> Task -> Sub-task -> Sub-sub-task. A level appears only when the node selected
  * above it `hasChildren`. Stale responses (from a selection that was changed meanwhile) are dropped.
  */
 export function useCascade() {
-  const [projects, setProjects] = useState<Project[]>([]);
+  const [allProjects, setProjects] = useState<Project[]>([]);
+  const [pickedClient, setPickedClient] = useState<string | null>(null);
   const [projectId, setProjectId] = useState<number | null>(null);
   const [slots, setSlots] = useState<Slot[]>([]);
   const [loading, setLoading] = useState(true);
@@ -67,6 +84,20 @@ export function useCascade() {
       .finally(() => token.current === mine && setLoading(false));
   }, []);
 
+  const clients = useMemo(() => clientsOf(allProjects), [allProjects]);
+  // Nothing to choose with a single client.
+  const clientKey = clients.length === 1 ? clients[0].key : pickedClient;
+  const projects = useMemo(() => allProjects.filter((p) => clientOf(p).key === clientKey), [allProjects, clientKey]);
+
+  const selectClient = useCallback(
+    (key: string | null) => {
+      setPickedClient(key);
+      selectProject(null);
+      setLoading(false);
+    },
+    [selectProject],
+  );
+
   const selectNode = useCallback(
     (level: number, id: number | null) => {
       ++token.current;
@@ -114,5 +145,5 @@ export function useCascade() {
     return { taskId: leaf.id, title: leaf.title, projectId: project.id, projectName: project.name, path: chain.map((n) => n.title) };
   }, [projects, projectId, slots]);
 
-  return { projects, projectId, levels, loading, error, task, selectProject, selectNode, retry };
+  return { clients, clientKey, selectClient, projects, projectId, levels, loading, error, task, selectProject, selectNode, retry };
 }

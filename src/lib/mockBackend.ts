@@ -13,6 +13,8 @@ import type {
   Session,
   TaskNode,
   TaskRef,
+  TaskStatusInfo,
+  TaskStatusKey,
   TimerSnapshot,
   ToastKind,
 } from "./types";
@@ -26,13 +28,14 @@ import type {
  */
 
 type Node = { id: number; title: string; status?: string; children?: Node[] };
-type MockProject = { id: number; name: string; clientName?: string; tasks: Node[] };
+type MockProject = { id: number; name: string; clientName?: string; clientId?: number; tasks: Node[] };
 
 const PROJECTS: MockProject[] = [
   {
     id: 1,
     name: "Website Redesign",
     clientName: "Acme Pvt Ltd",
+    clientId: 11,
     tasks: [
       {
         id: 101,
@@ -58,6 +61,7 @@ const PROJECTS: MockProject[] = [
     id: 2,
     name: "Mobile App",
     clientName: "Globex",
+    clientId: 12,
     tasks: [
       {
         id: 201,
@@ -124,7 +128,26 @@ const toNode = (n: Node): TaskNode => ({
   hasChildren: (n.children?.length ?? 0) > 0,
 });
 
+const STATUS_LABEL: Record<TaskStatusKey, string> = {
+  opentask: "Open Task",
+  inprogress: "In Progress",
+  review: "Review",
+  completed: "Completed",
+  onhold: "On Hold",
+  "re-assigned": "Re-assigned",
+  archived: "Archived",
+};
+
+/** Same rules as `task_status.rs`. */
+function nextStatuses(current: TaskStatusKey, admin: boolean): TaskStatusKey[] {
+  if (admin) return (["inprogress", "review", "completed", "onhold", "opentask"] as TaskStatusKey[]).filter((s) => s !== current);
+  if (current === "opentask" || current === "re-assigned") return ["inprogress"];
+  return current === "inprogress" ? ["review"] : [];
+}
+
 export type MockOptions = {
+  /** PMS admin / manager: may complete, hold and reopen tasks. Default false (member). */
+  admin?: boolean;
   /** Start already signed in. Default false. */
   signedIn?: boolean;
   /** First-run notice already accepted. Default true once signed in via `signedIn`, else false. */
@@ -164,6 +187,8 @@ export class MockBackend implements Backend {
     .reverse();
   private opts: Required<Pick<MockOptions, "latencyMs" | "trackingMode" | "linuxSession">>;
   private noticeAccepted: boolean;
+  private admin: boolean;
+  private statuses = new Map<number, TaskStatusKey>();
   /** Notes submitted through `submit_idle_note` (inspectable in tests). */
   readonly idleNotes: string[] = [];
 
@@ -173,6 +198,7 @@ export class MockBackend implements Backend {
       trackingMode: options.trackingMode ?? "visible",
       linuxSession: options.linuxSession ?? null,
     };
+    this.admin = options.admin ?? false;
     this.noticeAccepted = options.noticeAccepted ?? options.signedIn === true;
     this.session = options.signedIn ? this.makeSession("anita.rao@acme.com") : null;
     if (options.autoTick) this.interval = setInterval(() => this.tick(), 1000);
@@ -309,6 +335,15 @@ export class MockBackend implements Backend {
     return this.snapshot();
   }
 
+  private statusInfo(taskId: number): TaskStatusInfo {
+    const status = this.statuses.get(taskId) ?? "opentask";
+    return {
+      status,
+      label: STATUS_LABEL[status],
+      options: nextStatuses(status, this.admin).map((s) => ({ status: s, label: STATUS_LABEL[s] })),
+    };
+  }
+
   private rememberRecent(task: TaskRef): void {
     this.recents = [task, ...this.recents.filter((r) => r.taskId !== task.taskId)].slice(0, 5);
   }
@@ -357,7 +392,7 @@ export class MockBackend implements Backend {
       }
       case "list_projects":
         this.requireSession();
-        return PROJECTS.map<Project>((p) => ({ id: p.id, name: p.name, clientName: p.clientName }));
+        return PROJECTS.map<Project>((p) => ({ id: p.id, name: p.name, clientName: p.clientName, clientId: p.clientId }));
       case "list_tasks": {
         const { projectId } = a as unknown as Commands["list_tasks"][0];
         return (PROJECTS.find((p) => p.id === projectId)?.tasks ?? []).map(toNode);
@@ -379,6 +414,23 @@ export class MockBackend implements Backend {
       }
       case "recent_tasks":
         return this.recents.slice(0, 5);
+      case "get_task_status":
+        return this.statusInfo((a as unknown as Commands["get_task_status"][0]).taskId);
+      case "set_task_status": {
+        const { task, status } = a as unknown as Commands["set_task_status"][0];
+        if (!this.statusInfo(task.taskId).options.some((o) => o.status === status)) this.fail("validation", "This status change isn't allowed.");
+        const running = this.timer.task?.taskId;
+        const stops = status === "completed" || status === "onhold" || status === "opentask";
+        if (stops && running !== undefined && running !== task.taskId)
+          this.fail("busy", `Your timer is running on another task. Stop it before changing this one to ${STATUS_LABEL[status]}.`);
+        if (status === "inprogress" && running !== task.taskId) this.handle("start_timer", { task } as never);
+        this.statuses.set(task.taskId, status);
+        if (stops && running === task.taskId) {
+          this.stopInternal();
+          this.emitTimer();
+        }
+        return this.statusInfo(task.taskId);
+      }
       case "get_timer":
         return this.snapshot();
       case "retry_connection":
@@ -387,6 +439,7 @@ export class MockBackend implements Backend {
       case "start_timer": {
         const { task } = a as unknown as Commands["start_timer"][0];
         this.rememberRecent(task);
+        this.statuses.set(task.taskId, "inprogress");
         return this.setTimer({
           state: "working",
           timeLogId: this.nextLogId++,

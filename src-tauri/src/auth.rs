@@ -206,6 +206,13 @@ struct AuthResponse {
     user: Option<AxisUser>,
     #[serde(default)]
     memberships: Option<Vec<Membership>>,
+    /// App → role in the active company, e.g. `{"pms": "member"}`.
+    #[serde(default)]
+    roles: Option<serde_json::Value>,
+}
+
+fn pms_role(roles: Option<&serde_json::Value>) -> Option<String> {
+    roles.map(|r| r.get("pms").and_then(|v| v.as_str()).unwrap_or("").to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,6 +222,8 @@ struct SwitchResponse {
     active_tenant_id: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+    #[serde(default)]
+    roles: Option<serde_json::Value>,
 }
 
 /// Whether a refresh response really says "this session is over". Only Axis may sign the employee out: after a
@@ -241,6 +250,8 @@ pub struct AuthState {
     pub user: AxisUser,
     pub memberships: Vec<Membership>,
     pub active_tenant_id: String,
+    /// PMS role in the active company; empty when Axis did not say.
+    pub pms_role: String,
 }
 
 /// Public view of the signed-in identity (no tokens).
@@ -249,6 +260,8 @@ pub struct Identity {
     pub user: AxisUser,
     pub memberships: Vec<Membership>,
     pub active_tenant_id: String,
+    /// PMS role in the active company; empty when Axis did not say.
+    pub pms_role: String,
 }
 
 pub struct Auth {
@@ -317,6 +330,7 @@ impl Auth {
             user: s.user.clone(),
             memberships: s.memberships.clone(),
             active_tenant_id: s.active_tenant_id.clone(),
+            pms_role: s.pms_role.clone(),
         })
     }
 
@@ -337,12 +351,15 @@ impl Auth {
             .or_else(|| prev.as_ref().map(|p| p.active_tenant_id.clone()))
             .or_else(|| memberships.first().map(|m| m.tenant_id.clone()))
             .unwrap_or_default();
+        let pms_role =
+            pms_role(r.roles.as_ref()).or_else(|| prev.as_ref().map(|p| p.pms_role.clone())).unwrap_or_default();
         *guard = Some(AuthState {
             access_token: r.access_token,
             expires_at: expiry(r.expires_in),
             user,
             memberships,
             active_tenant_id: active,
+            pms_role,
         });
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -465,6 +482,8 @@ impl Auth {
             s.access_token = r.access_token;
             s.expires_at = expiry(r.expires_in);
             s.active_tenant_id = r.active_tenant_id.unwrap_or_else(|| tenant_id.to_string());
+            // Another company, another role: never carry the old one over.
+            s.pms_role = pms_role(r.roles.as_ref()).unwrap_or_default();
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -484,6 +503,13 @@ impl Auth {
         self.clear_local();
     }
 
+    /// Unit tests: signed in as user `u1` with a PMS role, without a server.
+    #[cfg(test)]
+    pub(crate) fn sign_in_for_test(&self, role: &str) {
+        let r = json!({"access_token": "t", "refresh_token": "r", "expires_in": 900, "user": {"id": "u1"}, "roles": {"pms": role}});
+        self.apply(serde_json::from_value(r).unwrap()).unwrap();
+    }
+
     fn clear_local(&self) {
         if let Ok(mut g) = self.state.write() {
             *g = None;
@@ -501,7 +527,7 @@ mod tests {
         let body = r#"{"access_token":"a","refresh_token":"r","expires_in":900,"active_tenant_id":"t1",
             "user":{"id":"u1","email":"e@x.com","first_name":"Anita","last_name":"Rao","display_name":null,"avatar_url":null},
             "memberships":[{"tenant_id":"t1","tenant_name":"Acme","slug":"acme","status":"active","apps_enabled":["pms"]}],
-            "roles":{},"permissions":[],"active_orgs":[]}"#;
+            "roles":{"pms":"member"},"permissions":[],"active_orgs":[]}"#;
         let r: AuthResponse = serde_json::from_str(body).unwrap();
         assert_eq!(r.memberships.as_ref().unwrap()[0].tenant_name.as_deref(), Some("Acme"));
         assert_eq!(r.user.as_ref().unwrap().best_display_name(), "Anita Rao");
@@ -510,6 +536,7 @@ mod tests {
         assert!(auth.is_signed_in());
         assert!(auth.has_stored_session());
         assert_eq!(auth.identity().unwrap().active_tenant_id, "t1");
+        assert_eq!(auth.identity().unwrap().pms_role, "member");
     }
 
     #[test]
@@ -564,6 +591,7 @@ mod tests {
             active_tenant_id: None,
             user: None,
             memberships: None,
+            roles: None,
         })
         .unwrap();
         auth

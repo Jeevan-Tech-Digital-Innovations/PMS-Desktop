@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::error::{AppError, AppResult, ErrorCode};
 use crate::queue::{Job, Queue};
 use crate::settings::{SettingsCache, TrackApps, TrackingSettings};
+use crate::task_status::{self, TaskStatus};
 use crate::timer::{self, Action, ActiveLog, BreakState, TimerModel, Totals};
 use crate::tracker::apps::{self, UsageTracker, WindowInfo};
 use crate::tracker::idle::{self, ActivitySampler};
@@ -417,6 +418,77 @@ impl Core {
         self.require_signed_in()?;
         let logs = self.api.time_logs().await?;
         Ok(catalog::recent_from_logs(logs, &self.catalog.cached(), catalog::RECENT_LIMIT))
+    }
+
+    // ── Task status ─────────────────────────────────────────────────────────
+
+    /// The task's status now, and what this person may change it to.
+    pub async fn task_status(&self, task_id: i64) -> AppResult<TaskStatusInfo> {
+        let (current, next) = self.load_task_status(task_id).await?;
+        Ok(task_status::info(current, &next))
+    }
+
+    async fn load_task_status(&self, task_id: i64) -> AppResult<(TaskStatus, Vec<TaskStatus>)> {
+        self.require_signed_in()?;
+        let me = self.ensure_me().await;
+        let admin = self.auth.identity().is_some_and(|i| task_status::is_admin_role(&i.pms_role));
+        let task = self.api.task(task_id).await?;
+        let current = TaskStatus::from_server(task.get("status").and_then(|s| s.as_str()));
+        let assigned = catalog::is_assigned(&task, &me);
+        let mut next = task_status::next_statuses(current, admin, assigned, None);
+        // Only "In Progress" depends on the project, so only then is the project looked up.
+        if next.contains(&TaskStatus::InProgress) {
+            let project_id = task.get("projectId").and_then(|p| p.as_i64());
+            let started = self
+                .api
+                .projects()
+                .await?
+                .iter()
+                .find(|p| project_id.is_some() && p.get("id").and_then(|i| i.as_i64()) == project_id)
+                .and_then(|p| p.get("status").and_then(|s| s.as_str()).map(task_status::project_started));
+            next = task_status::next_statuses(current, admin, assigned, started);
+        }
+        Ok((current, next))
+    }
+
+    /// Change a task's status and keep the timer in step with what PMS-API does to it: "In Progress" starts the
+    /// timer, "Completed" / "On Hold" / "Open Task" stop it, "Review" leaves it alone.
+    pub async fn set_task_status(&self, task: TaskRef, status: &str) -> AppResult<TaskStatusInfo> {
+        let target = TaskStatus::from_key(status).ok_or_else(|| AppError::validation("Unknown task status."))?;
+        let task_id = task.task_id;
+        let (current, next) = self.load_task_status(task_id).await?;
+        if current == target {
+            return Ok(task_status::info(current, &next));
+        }
+        if !next.contains(&target) {
+            return Err(AppError::validation(format!("This task can't be moved from {} to {}.", current.label(), target.label())));
+        }
+        if target == TaskStatus::InProgress && self.running_task() != Some(task_id) {
+            // Starting the timer sets the status too, and this way it is tracked from the first second.
+            self.start_timer(task).await?;
+        } else {
+            let _g = self.op.lock().await;
+            let running = self.running_task();
+            if target.stops_timer() && running.is_some_and(|id| id != task_id) {
+                return Err(AppError::busy(format!(
+                    "Your timer is running on another task. Stop it before changing this one to {}.",
+                    target.label()
+                )));
+            }
+            self.api.set_task_status(task_id, target.key()).await?;
+            if target.stops_timer()
+                && running == Some(task_id)
+                && let Err(e) = self.stop_locked(true, None).await
+            {
+                log::warn!("stop after the status change: {e}");
+            }
+        }
+        // The change is saved: a failed re-read must not look like a failed change.
+        Ok(self.task_status(task_id).await.unwrap_or_else(|_| task_status::info(target, &[])))
+    }
+
+    fn running_task(&self) -> Option<i64> {
+        lock(&self.timer).log.as_ref().map(|l| l.task.task_id)
     }
 
     pub async fn list_break_reasons(&self) -> AppResult<Vec<BreakReason>> {
@@ -1395,5 +1467,146 @@ impl Core {
         {
             log::warn!("stop on quit: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    /// Stub PMS-API holding one task (id 5, project 1, assigned to `u1`). Records every write.
+    fn stub(status: &'static str) -> (String, Calls) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let calls: Calls = Arc::default();
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            let mut status = status.to_string();
+            for c in l.incoming() {
+                let Ok(mut c) = c else { return };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Headers, then as much body as Content-Length says.
+                let (head, body) = loop {
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some((h, b)) = text.split_once("\r\n\r\n") {
+                        let len = h
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        if b.len() >= len {
+                            break (h.to_string(), b.to_string());
+                        }
+                    }
+                    if n == 0 {
+                        break (text, String::new());
+                    }
+                };
+                let line = head.lines().next().unwrap_or("").trim_end_matches(" HTTP/1.1").to_string();
+                if !line.starts_with("GET") {
+                    seen.lock().unwrap().push(format!("{line} {body}").trim().to_string());
+                }
+                let reply = if line == "PUT /tasks/5" {
+                    status = serde_json::from_str::<Value>(&body).unwrap()["status"].as_str().unwrap().to_string();
+                    json!({"id": 5})
+                } else if line == "GET /tasks/5" {
+                    json!({"id": 5, "projectId": 1, "status": status, "members": ["u1"]})
+                } else if line == "POST /tasks/5/time-logs/start" {
+                    status = "inprogress".into();
+                    json!({"id": 90, "taskId": 5})
+                } else if line.starts_with("GET /projects") {
+                    json!([{"id": 1, "name": "P", "status": "In Progress"}])
+                } else if line == "GET /employees/me" {
+                    json!({"data": {"id": "u1"}})
+                } else {
+                    json!(0)
+                }
+                .to_string();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        (base, calls)
+    }
+
+    fn task(id: i64) -> TaskRef {
+        TaskRef { task_id: id, title: "T".into(), project_id: 1, project_name: "P".into(), path: vec!["T".into()] }
+    }
+
+    fn core(base: String, role: &str, running: Option<i64>) -> Arc<Core> {
+        let mut cfg = Config::load();
+        cfg.api_url = base;
+        cfg.data_dir = std::env::temp_dir().join(format!("pms-core-test-{}", uuid::Uuid::new_v4().simple()));
+        let core = Core::new(cfg, Arc::new(crate::auth::MemoryStore::default()));
+        core.auth.sign_in_for_test(role);
+        if let Some(id) = running {
+            let log = ActiveLog { id: 80, task: task(id), started_at: now_fixed() };
+            lock(&core.timer).start(log, TimerState::Working, Totals::default(), Instant::now(), true);
+        }
+        core
+    }
+
+    fn calls(c: &Calls) -> Vec<String> {
+        c.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn member_submits_for_review_and_the_timer_keeps_running() {
+        let (base, seen) = stub("inprogress");
+        let core = core(base, "member", Some(5));
+        let info = core.set_task_status(task(5), "review").await.unwrap();
+        assert_eq!(info.status, "review");
+        assert!(info.options.is_empty());
+        assert!(core.is_running());
+        assert_eq!(calls(&seen), vec![r#"PUT /tasks/5 {"status":"review"}"#]);
+    }
+
+    #[tokio::test]
+    async fn member_cannot_complete() {
+        let (base, seen) = stub("inprogress");
+        let core = core(base, "member", Some(5));
+        let e = core.set_task_status(task(5), "completed").await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Validation);
+        assert!(core.is_running());
+        assert!(calls(&seen).is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn completing_the_running_task_stops_the_timer() {
+        let (base, seen) = stub("review");
+        let core = core(base, "admin", Some(5));
+        let info = core.set_task_status(task(5), "completed").await.unwrap();
+        assert_eq!(info.status, "completed");
+        assert!(!core.is_running());
+        assert_eq!(calls(&seen)[0], r#"PUT /tasks/5 {"status":"completed"}"#);
+    }
+
+    #[tokio::test]
+    async fn completing_another_task_never_kills_the_running_timer() {
+        let (base, seen) = stub("review");
+        let core = core(base, "admin", Some(6));
+        let e = core.set_task_status(task(5), "completed").await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Busy);
+        assert!(core.is_running());
+        assert!(calls(&seen).is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn in_progress_starts_the_timer() {
+        let (base, seen) = stub("opentask");
+        let core = core(base, "member", None);
+        let info = core.set_task_status(task(5), "inprogress").await.unwrap();
+        assert_eq!(info.status, "inprogress");
+        assert_eq!(core.running_task(), Some(5));
+        assert_eq!(calls(&seen), vec!["POST /tasks/5/time-logs/start []"]);
     }
 }
