@@ -149,3 +149,24 @@ pub async fn app_info(core: CoreState<'_>) -> AppResult<AppInfo> {
         linux_session: crate::config::linux_session().map(str::to_string),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    /// Tauri refuses a command that is registered but not also listed in build.rs and granted to the window.
+    #[test]
+    fn every_command_is_granted_to_the_window() {
+        let capabilities: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let granted = capabilities["permissions"].as_array().unwrap();
+        let names: Vec<&str> = include_str!("lib.rs")
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("commands::"))
+            .map(|l| l.trim_end_matches(','))
+            .collect();
+        assert!(names.contains(&"get_session"), "commands found in lib.rs");
+        for name in names {
+            assert!(include_str!("../build.rs").contains(&format!("\"{name}\",")), "{name} is missing in build.rs");
+            let permission = format!("allow-{}", name.replace('_', "-"));
+            assert!(granted.iter().any(|p| *p == permission.as_str()), "{permission} is missing in capabilities/default.json");
+        }
+    }
+}
