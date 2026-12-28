@@ -223,6 +223,16 @@ impl Api {
         parse_body(&self.send(|c| c.get(&url)).await?)
     }
 
+    /// A read the app can do without. Unlike `get`, its failure never marks the app offline and a 401 never refreshes
+    /// or ends the session: the caller just tries again later.
+    async fn get_optional(&self, path: &str) -> AppResult<Option<Value>> {
+        let (token, _) = self.auth.access_token().await?;
+        let resp = self.http.get(self.url(path)).bearer_auth(token).send().await.map_err(AppError::from)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(AppError::from)?;
+        if (200..300).contains(&status) { parse_body(&text) } else { Err(AppError::from_status(status, &text)) }
+    }
+
     async fn post(&self, path: &str, body: Option<Value>) -> AppResult<Option<Value>> {
         let url = self.url(path);
         let text = self
@@ -284,6 +294,24 @@ impl Api {
     /// (see `TaskStatus::stops_timer`) the user's time log.
     pub async fn set_task_status(&self, task_id: i64, status: &str) -> AppResult<()> {
         self.put(&format!("/tasks/{task_id}"), Some(json!({ "status": status }))).await.map(|_| ())
+    }
+
+    // ── Notifications (optional reads) ──
+
+    pub async fn unread_notifications(&self) -> AppResult<u64> {
+        let v = self.get_optional("/notifications/unread-count").await?.map(unwrap_data);
+        v.and_then(|v| v.get("unreadCount").and_then(|c| c.as_u64())).ok_or_else(|| AppError::server("Unexpected response from PMS."))
+    }
+
+    /// Every notification of the user, read ones included (the API has no paging here), so load it only when needed.
+    pub async fn notifications(&self) -> AppResult<Vec<Value>> {
+        match self.get_optional("/notifications").await?.map(unwrap_data) {
+            Some(Value::Object(mut m)) => match m.remove("notifications") {
+                Some(Value::Array(a)) => Ok(a),
+                _ => Err(AppError::server("Unexpected response from PMS.")),
+            },
+            _ => Err(AppError::server("Unexpected response from PMS.")),
+        }
     }
 
     // ── Time logs ──

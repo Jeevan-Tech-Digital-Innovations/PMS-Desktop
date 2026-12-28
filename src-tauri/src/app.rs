@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local, Utc};
 
+use crate::alerts::{self, Alert};
 use crate::alive::{self, AliveFile, AliveState};
 use crate::api::{Api, ServerState, TimeLog};
 use crate::auth::{Auth, SecretStore};
@@ -29,6 +30,8 @@ use crate::ui::Ui;
 const FIRST_RUN_FILE: &str = "first-run-notice-accepted";
 /// How often the connection (or a session restore) is retried while offline.
 const RECOVERY_POLL: Duration = Duration::from_secs(5);
+/// How often new review / completed notifications are looked for.
+const ALERT_POLL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Track {
@@ -72,6 +75,7 @@ pub struct Core {
     last_resume_attempt: Mutex<Option<Instant>>,
     alive: AliveFile,
     pending: Mutex<Option<Pending>>,
+    alerts: alerts::Seen,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +99,7 @@ impl Core {
         let alive = AliveFile::new(&cfg.data_dir);
         // A record left by the previous run: the computer or the app went away without a clean stop.
         let pending = alive.load().map(|state| Pending { state, forced: false, reason: Some("turned off") });
+        let alerts = alerts::Seen::new(&cfg.data_dir);
         let restoring = AtomicBool::new(auth.has_stored_session());
         Arc::new(Self {
             restoring,
@@ -115,6 +120,7 @@ impl Core {
             last_resume_attempt: Mutex::new(None),
             alive,
             pending: Mutex::new(pending),
+            alerts,
         })
     }
 
@@ -485,6 +491,32 @@ impl Core {
         }
         // The change is saved: a failed re-read must not look like a failed change.
         Ok(self.task_status(task_id).await.unwrap_or_else(|_| task_status::info(target, &[])))
+    }
+
+    // ── Review / completed alerts ───────────────────────────────────────────
+
+    /// The signed-in user and company, as the key of what was already shown.
+    fn alert_account(&self) -> Option<String> {
+        let i = self.auth.identity()?;
+        (!i.user.id.is_empty()).then(|| format!("{}:{}", i.user.id, i.active_tenant_id))
+    }
+
+    /// New alerts to show now. Read-only and independent of the timer: it takes no `op` lock.
+    async fn new_alerts(&self) -> AppResult<Vec<Alert>> {
+        // Before the settings are known the tracking mode is too; silent mode shows no notifications at all.
+        let visible = self.settings.peek().is_some_and(|s| s.mode == TrackingMode::Visible);
+        let ready = visible && self.auth.is_signed_in() && self.api.is_online() && !self.restoring.load(Ordering::Relaxed);
+        let Some(account) = self.alert_account().filter(|_| ready) else { return Ok(Vec::new()) };
+        let unread = self.api.unread_notifications().await?;
+        if !self.alerts.needs_list(&account, unread) {
+            return Ok(Vec::new());
+        }
+        let list = self.api.notifications().await?;
+        // Signed out or switched company meanwhile: the list may belong to the other account.
+        if self.alert_account().as_ref() != Some(&account) {
+            return Ok(Vec::new());
+        }
+        Ok(self.alerts.take(&account, unread, &list))
     }
 
     fn running_task(&self) -> Option<i64> {
@@ -1268,6 +1300,17 @@ impl Core {
         let c = self.clone();
         tauri::async_runtime::spawn(async move { c.tick_loop().await });
 
+        let c = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(ALERT_POLL).await;
+                match c.new_alerts().await {
+                    Ok(alerts) => alerts.iter().for_each(|a| c.ui.notify(&a.title, &a.body)),
+                    Err(e) => log::debug!("notifications: {e}"),
+                }
+            }
+        });
+
         // Ubuntu: stop the timer on shutdown / restart (systemd-logind) and learn the exact sleep start.
         #[cfg(target_os = "linux")]
         crate::tracker::logind::spawn(self.clone());
@@ -1478,14 +1521,13 @@ mod tests {
 
     type Calls = Arc<Mutex<Vec<String>>>;
 
-    /// Stub PMS-API holding one task (id 5, project 1, assigned to `u1`). Records every write.
-    fn stub(status: &'static str) -> (String, Calls) {
+    /// Stub HTTP server: `reply` gets the request line and the body. Records every write.
+    fn serve(mut reply: impl FnMut(&str, &str) -> (u16, Value) + Send + 'static) -> (String, Calls) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let calls: Calls = Arc::default();
         let seen = calls.clone();
         std::thread::spawn(move || {
-            let mut status = status.to_string();
             for c in l.incoming() {
                 let Ok(mut c) = c else { return };
                 let mut req = Vec::new();
@@ -1512,30 +1554,60 @@ mod tests {
                 if !line.starts_with("GET") {
                     seen.lock().unwrap().push(format!("{line} {body}").trim().to_string());
                 }
-                let reply = if line == "PUT /tasks/5" {
-                    status = serde_json::from_str::<Value>(&body).unwrap()["status"].as_str().unwrap().to_string();
-                    json!({"id": 5})
-                } else if line == "GET /tasks/5" {
-                    json!({"id": 5, "projectId": 1, "status": status, "members": ["u1"]})
-                } else if line == "POST /tasks/5/time-logs/start" {
-                    status = "inprogress".into();
-                    json!({"id": 90, "taskId": 5})
-                } else if line.starts_with("GET /projects") {
-                    json!([{"id": 1, "name": "P", "status": "In Progress"}])
-                } else if line == "GET /employees/me" {
-                    json!({"data": {"id": "u1"}})
-                } else {
-                    json!(0)
-                }
-                .to_string();
+                let (code, reply) = reply(&line, &body);
+                let reply = reply.to_string();
                 let _ = write!(
                     c,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 );
             }
         });
         (base, calls)
+    }
+
+    /// PMS-API holding one task (id 5, project 1, assigned to `u1`).
+    fn stub(status: &str) -> (String, Calls) {
+        let mut status = status.to_string();
+        serve(move |line, body| {
+            let v = if line == "PUT /tasks/5" {
+                status = serde_json::from_str::<Value>(body).unwrap()["status"].as_str().unwrap().to_string();
+                json!({"id": 5})
+            } else if line == "GET /tasks/5" {
+                json!({"id": 5, "projectId": 1, "status": status, "members": ["u1"]})
+            } else if line == "POST /tasks/5/time-logs/start" {
+                status = "inprogress".into();
+                json!({"id": 90, "taskId": 5})
+            } else if line.starts_with("GET /projects") {
+                json!([{"id": 1, "name": "P", "status": "In Progress"}])
+            } else if line == "GET /employees/me" {
+                json!({"data": {"id": "u1"}})
+            } else {
+                json!(0)
+            };
+            (200, v)
+        })
+    }
+
+    /// PMS-API with a growing list of unread review notifications (ids 1..=count).
+    fn stub_notifications(count: Arc<Mutex<i64>>, mode: &'static str) -> (String, Calls) {
+        serve(move |line, _| {
+            let n = *count.lock().unwrap();
+            let v = match line {
+                "GET /employees/me" => json!({"data": {"id": "u1", "trackingScenario": mode}}),
+                "GET /notifications/unread-count" => json!({"unreadCount": n}),
+                "GET /notifications" => {
+                    let list: Vec<Value> = (1..=n)
+                        .rev()
+                        .map(|i| json!({"id": i, "isRead": false, "notificationType": "REVIEW", "senderName": "Priya",
+                                        "message": "p@x.com moved task \"T\" to Review."}))
+                        .collect();
+                    json!({"notifications": list, "unreadCount": n})
+                }
+                _ => json!(0),
+            };
+            (200, v)
+        })
     }
 
     fn task(id: i64) -> TaskRef {
@@ -1608,5 +1680,45 @@ mod tests {
         assert_eq!(info.status, "inprogress");
         assert_eq!(core.running_task(), Some(5));
         assert_eq!(calls(&seen), vec!["POST /tasks/5/time-logs/start []"]);
+    }
+    #[tokio::test]
+    async fn a_new_review_is_announced_once_and_only_reads() {
+        let count = Arc::new(Mutex::new(3));
+        let (base, seen) = stub_notifications(count.clone(), "Visible");
+        let core = core(base, "admin", Some(5));
+        assert!(core.new_alerts().await.unwrap().is_empty(), "settings not known yet");
+        core.settings.refresh(&core.api).await.unwrap();
+        assert!(core.new_alerts().await.unwrap().is_empty(), "old ones stay quiet");
+        *count.lock().unwrap() = 4;
+        let a = core.new_alerts().await.unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].body, "Priya moved task \"T\" to Review.");
+        assert!(core.new_alerts().await.unwrap().is_empty());
+        assert!(core.is_running());
+        assert!(calls(&seen).is_empty(), "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn silent_mode_shows_no_alerts() {
+        let count = Arc::new(Mutex::new(0));
+        let (base, _) = stub_notifications(count.clone(), "Silent");
+        let core = core(base, "admin", None);
+        core.settings.refresh(&core.api).await.unwrap();
+        assert!(core.new_alerts().await.unwrap().is_empty());
+        *count.lock().unwrap() = 1;
+        assert!(core.new_alerts().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_notification_check_changes_nothing() {
+        for code in [401, 404, 500] {
+            let (base, _) = serve(move |line, _| {
+                if line.starts_with("GET /notifications") { (code, json!({})) } else { (200, json!({"data": {"id": "u1"}})) }
+            });
+            let core = core(base, "admin", Some(5));
+            core.settings.refresh(&core.api).await.unwrap();
+            assert!(core.new_alerts().await.is_err());
+            assert!(core.auth.is_signed_in() && core.api.is_online() && core.is_running(), "{code}");
+        }
     }
 }

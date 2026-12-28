@@ -1,5 +1,6 @@
 //! PMS Desktop 2: Rust core. Contract with the React screen: docs/ARCHITECTURE.md.
 
+pub mod alerts;
 pub mod alive;
 pub mod api;
 pub mod app;

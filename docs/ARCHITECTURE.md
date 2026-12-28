@@ -100,6 +100,7 @@ Response shapes: see `src-tauri/src/api.rs`; many wrap data in `{data: ...}`.
 | Recent tasks | `GET /tasks/time-logs` (latest distinct tasks) |
 | Heartbeat (**required**: server ends timers with no heartbeat for 5 min, ending the log at the last heartbeat) | `PUT /tasks/time-logs/{timeLogId}/heartbeat` every 30 s |
 | Breaks | `GET /breaks/reasons`, `POST /tasks/time-logs/{timeLogId}/breaks/start` `{breakReasonId}`, `PUT /tasks/time-logs/{timeLogId}/breaks/stop` |
+| Review / completed alerts | `GET /notifications/unread-count` every 30 s → `{unreadCount}`; `GET /notifications` → `{notifications: [{id, notificationType, message, senderName, isRead}]}` only when the count changed (or every 10 min while something is unread) |
 | Idle note | `POST /tasks/time-logs/{timeLogId}/notes` `{noteText}` (1–120 chars) |
 | Screenshot | `POST /screenshots/upload/{timeLogId}` multipart: `file` (JPEG), `capturedAt`, `keyboardActivityPercent`, `mouseActivityPercent`, `activeWindowTitle` |
 | App usage | `POST /activity/apps/bulk` `[{appName, url, startTime, endTime, durationSeconds, timeLogId}]` |
@@ -275,6 +276,16 @@ Platform sources:
 - Employee settings: cached 15 min.
 - Screenshots, app usage, activity samples and idle detection run only in `working`. Work time accrues in `working` and
   `paused` (the server counts `PRODUCTIVE_PAUSE` as productive), break time in `break`, nothing in `away` / `idle`.
+
+### Review and completed alerts (`alerts.rs`)
+
+PMS-API stores a notification for the project manager and the task's creator when someone else moves a task to Review
+(`REVIEW`) or Completed (`COMPLETED`). The app shows those two types as desktop notifications; all others stay web-only.
+
+- Each is shown once: the highest id handled is kept per user + company in `<app data>/alerts-seen.json`. The first check of
+  an account only sets the starting point. More than two at once become one summary.
+- Read-only: nothing is marked as read. No `op` lock, and a failed check never marks the app offline or touches the session.
+- Not in silent mode. The user's notification switches in PMS web apply, because PMS-API then stores nothing.
 
 ## 8. Tracking mode
 
