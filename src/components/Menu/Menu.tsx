@@ -8,11 +8,13 @@ type MenuProps = {
   trigger: ReactNode;
   triggerClassName?: string;
   align?: "left" | "right";
+  /** `top` opens upwards, for triggers at the bottom of the window. */
+  placement?: "bottom" | "top";
   children: (api: { close: () => void }) => ReactNode;
 };
 
 /** Small popover menu: click-outside and Esc close it, arrow keys move between items. */
-export function Menu({ label, trigger, triggerClassName, align = "left", children }: MenuProps) {
+export function Menu({ label, trigger, triggerClassName, align = "left", placement = "bottom", children }: MenuProps) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
@@ -61,7 +63,7 @@ export function Menu({ label, trigger, triggerClassName, align = "left", childre
         {trigger}
       </button>
       {open && (
-        <div id={id} role="menu" aria-label={label} className={`${styles.panel} ${align === "right" ? styles.right : styles.left}`}>
+        <div id={id} role="menu" aria-label={label} className={`${styles.panel} ${align === "right" ? styles.right : styles.left} ${placement === "top" ? styles.up : ""}`}>
           {children({ close: () => close() })}
         </div>
       )}

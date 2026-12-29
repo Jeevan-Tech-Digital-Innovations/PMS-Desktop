@@ -6,6 +6,7 @@ import { Button } from "../components/Button/Button";
 import { Header } from "../components/Header/Header";
 import { Icon } from "../components/Icon/Icon";
 import { OfflineBanner } from "../components/OfflineBanner/OfflineBanner";
+import { TaskStatus } from "../components/TaskStatus/TaskStatus";
 import { StatePill } from "../components/StatePill/StatePill";
 import { useAppState, useStore } from "../state/StoreProvider";
 import shared from "./views.module.css";
@@ -44,6 +45,12 @@ export function TimerView({ session }: { session: Session }) {
             {task?.title ?? "No task"}
           </h1>
           {task && <p className={styles.path}>{taskBreadcrumb(task)}</p>}
+          {task && (
+            <div className={styles.taskStatus}>
+              <span>Task status</span>
+              <TaskStatus task={task} />
+            </div>
+          )}
         </section>
 
         <div className={`${styles.clock} ${styles[`state_${state}`]}`} role="timer" aria-label={`Elapsed time on this task ${formatClock(timer.elapsedSeconds)}`}>

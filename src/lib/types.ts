@@ -11,7 +11,10 @@ export type Session = {
   trackingMode: "visible" | "silent";
   firstRunNoticeAccepted: boolean;
 };
-export type Project = { id: number; name: string; clientName?: string };
+export type Project = { id: number; name: string; clientName?: string; clientId?: number };
+export type TaskStatusKey = "opentask" | "inprogress" | "review" | "completed" | "onhold" | "re-assigned" | "archived";
+/** `options`: what this person may change the status to (empty: nothing). */
+export type TaskStatusInfo = { status: TaskStatusKey; label: string; options: { status: TaskStatusKey; label: string }[] };
 export type TaskNode = { id: number; title: string; status?: string; hasChildren: boolean };
 /** `path` = breadcrumb titles. */
 export type TaskRef = { taskId: number; title: string; projectId: number; projectName: string; path: string[] };
@@ -41,7 +44,10 @@ export type AppInfo = {
   linuxSession: "x11" | "wayland" | null;
 };
 
-export type IdleNoteMode = "off" | "optional" | "mandatory";
+export type IdleReasonType = "MEETING" | "CALL" | "OFFLINE_WORK" | "OTHER";
+export type IdlePeriod = { id: number; taskName: string | null; startTime: string; endTime: string; durationSeconds: number };
+/** `since`: last activity, while PMS does not have the finished period yet. `periods`: oldest first. */
+export type IdleQuestion = { mandatory: boolean; since: string | null; periods: IdlePeriod[] };
 export type ToastKind = "info" | "success" | "warning" | "error";
 
 /** command name -> [args, result] */
@@ -56,6 +62,8 @@ export type Commands = {
   list_subtasks: [{ taskId: number }, TaskNode[]];
   search_tasks: [{ query: string }, TaskRef[]];
   recent_tasks: [void, TaskRef[]];
+  get_task_status: [{ taskId: number }, TaskStatusInfo];
+  set_task_status: [{ task: TaskRef; status: TaskStatusKey }, TaskStatusInfo];
   get_timer: [void, TimerSnapshot];
   retry_connection: [void, TimerSnapshot];
   start_timer: [{ task: TaskRef }, TimerSnapshot];
@@ -66,7 +74,9 @@ export type Commands = {
   list_break_reasons: [void, BreakReason[]];
   start_break: [{ reasonId: string }, TimerSnapshot];
   end_break: [void, TimerSnapshot];
-  submit_idle_note: [{ text: string }, void];
+  get_idle_question: [void, IdleQuestion | null];
+  submit_idle_reason: [{ id: number; reasonType: IdleReasonType; note: string }, IdleQuestion | null];
+  skip_idle_reason: [{ id: number }, IdleQuestion | null];
   overtime_decision: [{ continueOvertime: boolean }, TimerSnapshot];
   open_pms_web: [void, void];
   app_info: [void, AppInfo];
@@ -76,8 +86,7 @@ export type Commands = {
 export type Events = {
   "timer:changed": TimerSnapshot;
   "session:changed": Session | null;
-  "idle:started": { idleSeconds: number; note: IdleNoteMode };
-  "idle:ended": { resumed: boolean };
+  "idle:question": IdleQuestion | null;
   "overtime:prompt": Record<string, never>;
   toast: { kind: ToastKind; message: string };
   navigate: { to: "picker" | "timer" };

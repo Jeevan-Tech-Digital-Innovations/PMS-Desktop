@@ -1,4 +1,4 @@
-import { IdleNoteSheet } from "./components/IdleNoteSheet/IdleNoteSheet";
+import { IdleReasonSheet } from "./components/IdleReasonSheet/IdleReasonSheet";
 import { OvertimeDialog } from "./components/OvertimeDialog/OvertimeDialog";
 import { Spinner } from "./components/Spinner/Spinner";
 import { Toasts } from "./components/Toasts/Toasts";
@@ -43,7 +43,7 @@ export default function App() {
       </div>
       {signedIn && (
         <>
-          <IdleNoteSheet />
+          <IdleReasonSheet />
           <OvertimeDialog />
         </>
       )}

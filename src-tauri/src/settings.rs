@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::api::Api;
-use crate::types::{IdleNoteMode, TrackingMode};
+use crate::types::TrackingMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackApps {
@@ -24,7 +24,6 @@ pub struct TrackingSettings {
     pub blur: bool,
     pub screenshot_notifications: bool,
     pub track_apps: TrackApps,
-    pub idle_note: IdleNoteMode,
     pub mode: TrackingMode,
 }
 
@@ -36,25 +35,8 @@ impl Default for TrackingSettings {
             blur: false,
             screenshot_notifications: true,
             track_apps: TrackApps::Both,
-            idle_note: IdleNoteMode::Off,
             mode: TrackingMode::Visible,
         }
-    }
-}
-
-/// `idleNotesSetting`: "Disabled" → off, "... Not Mandatory" → optional, "... Mandatory" → mandatory.
-pub fn parse_idle_note(s: Option<&str>) -> IdleNoteMode {
-    let s = s.unwrap_or("").trim().to_lowercase();
-    if s.is_empty() || s.contains("disable") || s == "off" || s == "no" {
-        IdleNoteMode::Off
-    } else if s.contains("not mandatory") || s.contains("optional") {
-        IdleNoteMode::Optional
-    } else if s.contains("mandatory") || s.contains("required") {
-        IdleNoteMode::Mandatory
-    } else if s.contains("enable") {
-        IdleNoteMode::Optional
-    } else {
-        IdleNoteMode::Off
     }
 }
 
@@ -97,7 +79,6 @@ pub fn parse_settings(v: &Value) -> TrackingSettings {
         blur: s("screenshotBlur").is_some_and(|b| b.trim().eq_ignore_ascii_case("on")),
         screenshot_notifications: !s("screenshotNotifications").is_some_and(|b| b.trim().to_lowercase().starts_with("disable")),
         track_apps: parse_track_apps(s("trackAppsUrls")),
-        idle_note: parse_idle_note(s("idleNotesSetting")),
         mode: if s("trackingScenario").is_some_and(|m| m.trim().eq_ignore_ascii_case("silent")) {
             TrackingMode::Silent
         } else {
@@ -160,19 +141,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn idle_note_setting_parsing() {
-        assert_eq!(parse_idle_note(Some("Disabled")), IdleNoteMode::Off);
-        assert_eq!(parse_idle_note(Some("DISABLED")), IdleNoteMode::Off);
-        assert_eq!(parse_idle_note(Some("Enable But Not Mandatory")), IdleNoteMode::Optional);
-        assert_eq!(parse_idle_note(Some("enabled but not mandatory")), IdleNoteMode::Optional);
-        assert_eq!(parse_idle_note(Some("Enabled & Mandatory")), IdleNoteMode::Mandatory);
-        assert_eq!(parse_idle_note(Some("MANDATORY")), IdleNoteMode::Mandatory);
-        assert_eq!(parse_idle_note(Some("")), IdleNoteMode::Off);
-        assert_eq!(parse_idle_note(None), IdleNoteMode::Off);
-        assert_eq!(parse_idle_note(Some("something else")), IdleNoteMode::Off);
-    }
-
-    #[test]
     fn screenshot_interval_parsing() {
         assert_eq!(parse_screenshot_interval(Some("5min.")).as_secs(), 300);
         assert_eq!(parse_screenshot_interval(Some("10min.")).as_secs(), 600);
@@ -194,13 +162,12 @@ mod tests {
     fn full_settings() {
         let s = parse_settings(&json!({
             "id": "abc", "screenshotTimer": "5min.", "screenshotBlur": "On", "screenshotNotifications": "Disable",
-            "trackAppsUrls": "Track Apps only", "idleNotesSetting": "Enabled & Mandatory", "trackingScenario": "Silent"
+            "trackAppsUrls": "Track Apps only", "trackingScenario": "Silent"
         }));
         assert_eq!(s.employee_id.as_deref(), Some("abc"));
         assert!(s.blur);
         assert!(!s.screenshot_notifications);
         assert_eq!(s.mode, TrackingMode::Silent);
-        assert_eq!(s.idle_note, IdleNoteMode::Mandatory);
         let d = parse_settings(&json!({}));
         assert_eq!(d.mode, TrackingMode::Visible);
         assert!(d.screenshot_notifications);

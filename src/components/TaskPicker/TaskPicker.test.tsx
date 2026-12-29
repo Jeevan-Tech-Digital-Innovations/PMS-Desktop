@@ -1,10 +1,11 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { setBackend } from "../../lib/backend";
 import { MockBackend } from "../../lib/mockBackend";
 import type { TaskRef } from "../../lib/types";
 import { TaskPicker } from "./TaskPicker";
+import { clientsOf } from "./useCascade";
 
 function setup() {
   setBackend(new MockBackend({ signedIn: true }));
@@ -16,14 +17,53 @@ function setup() {
   return { user, onSelect, onStartRecent, last };
 }
 
+async function pickClient(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await screen.findByRole("option", { name });
+  await user.selectOptions(screen.getByRole("combobox", { name: "Client" }), name);
+}
+
+describe("client drop-down", () => {
+  it("lists only the chosen client's projects, after a client is chosen", async () => {
+    const { user } = setup();
+    await screen.findByRole("option", { name: "Globex" });
+    const project = screen.getByRole("combobox", { name: "Project" });
+    expect(project).toBeDisabled();
+    await pickClient(user, "Globex");
+    expect(project).toBeEnabled();
+    expect(within(project).getAllByRole("option").map((o) => o.textContent)).toEqual(["Select a project…", "Mobile App"]);
+  });
+
+  it("groups by client id, then name, with 'No client' last", () => {
+    const list = clientsOf([
+      { id: 1, name: "a" },
+      { id: 2, name: "b", clientName: "Zeta", clientId: 9 },
+      { id: 3, name: "c", clientName: "Zeta", clientId: 9 },
+      { id: 4, name: "d", clientName: "Acme" },
+      { id: 5, name: "e", clientName: "ACME " },
+    ]);
+    expect(list.map((c) => c.name)).toEqual(["ACME", "Zeta", "No client"]);
+  });
+
+  it("preselects the only client", async () => {
+    const mock = new MockBackend({ signedIn: true });
+    const invoke = mock.invoke.bind(mock);
+    vi.spyOn(mock, "invoke").mockImplementation(((cmd: string, ...args: never[]) =>
+      cmd === "list_projects" ? Promise.resolve([{ id: 2, name: "Mobile App", clientName: "Globex", clientId: 12 }]) : invoke(cmd as never, ...(args as []))) as never);
+    setBackend(mock);
+    render(<TaskPicker onSelect={vi.fn()} onStartRecent={vi.fn()} />);
+    expect(await screen.findByRole("option", { name: "Mobile App" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Client" })).toHaveDisplayValue("Globex");
+  });
+});
+
 describe("TaskPicker cascade", () => {
   it("shows a level only when the selected node has children", async () => {
     const { user, last } = setup();
-    const project = await screen.findByRole("combobox", { name: "Project" });
-    await waitFor(() => expect(screen.getAllByRole("option", { name: /Website Redesign/ })).toHaveLength(1));
+    await pickClient(user, "Acme Pvt Ltd");
+    const project = screen.getByRole("combobox", { name: "Project" });
     expect(screen.queryByRole("combobox", { name: "Task" })).not.toBeInTheDocument();
 
-    await user.selectOptions(project, "Website Redesign (Acme Pvt Ltd)");
+    await user.selectOptions(project, "Website Redesign");
     const task = await screen.findByRole("combobox", { name: "Task" });
     expect(screen.queryByRole("combobox", { name: "Sub-task" })).not.toBeInTheDocument();
 
@@ -43,9 +83,9 @@ describe("TaskPicker cascade", () => {
 
   it("drops deeper levels when a higher level changes", async () => {
     const { user, last } = setup();
-    const project = await screen.findByRole("combobox", { name: "Project" });
-    await waitFor(() => expect(screen.getAllByRole("option", { name: /Mobile App/ })).toHaveLength(1));
-    await user.selectOptions(project, "Website Redesign (Acme Pvt Ltd)");
+    await pickClient(user, "Acme Pvt Ltd");
+    const project = screen.getByRole("combobox", { name: "Project" });
+    await user.selectOptions(project, "Website Redesign");
     await user.selectOptions(await screen.findByRole("combobox", { name: "Task" }), "Homepage ›");
     expect(await screen.findByRole("combobox", { name: "Sub-task" })).toBeInTheDocument();
 
@@ -53,6 +93,8 @@ describe("TaskPicker cascade", () => {
     await waitFor(() => expect(screen.queryByRole("combobox", { name: "Sub-task" })).not.toBeInTheDocument());
     expect(last()?.taskId).toBe(103);
 
+    await pickClient(user, "No client");
+    expect(last()).toBeNull();
     await user.selectOptions(project, "Internal Operations");
     expect(await screen.findByRole("option", { name: "Team meeting" })).toBeInTheDocument();
     expect(last()).toBeNull();

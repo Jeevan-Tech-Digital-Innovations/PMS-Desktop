@@ -113,18 +113,34 @@ export function TaskPicker({ onSelect, onStartRecent, disabled, online = true }:
       ) : (
         <>
           <section className={styles.cascade} aria-label="Choose a task">
+            <Field id={`${baseId}-client`} label="Client">
+              <select
+                id={`${baseId}-client`}
+                className={styles.select}
+                value={cascade.clientKey ?? ""}
+                disabled={disabled}
+                onChange={(e) => cascade.selectClient(e.target.value || null)}
+              >
+                <option value="">Select a client…</option>
+                {cascade.clients.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <Field id={`${baseId}-project`} label="Project">
               <select
                 id={`${baseId}-project`}
                 className={styles.select}
                 value={cascade.projectId ?? ""}
-                disabled={disabled}
+                disabled={disabled || cascade.clientKey === null}
                 onChange={(e) => cascade.selectProject(e.target.value ? Number(e.target.value) : null)}
               >
                 <option value="">Select a project…</option>
                 {cascade.projects.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.clientName ? `${p.name} (${p.clientName})` : p.name}
+                    {p.name}
                   </option>
                 ))}
               </select>

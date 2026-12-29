@@ -5,6 +5,7 @@ import { Button } from "../components/Button/Button";
 import { Header } from "../components/Header/Header";
 import { Icon } from "../components/Icon/Icon";
 import { OfflineBanner } from "../components/OfflineBanner/OfflineBanner";
+import { TaskStatus } from "../components/TaskStatus/TaskStatus";
 import { TaskPicker } from "../components/TaskPicker/TaskPicker";
 import { useAppState, useStore } from "../state/StoreProvider";
 import styles from "./views.module.css";
@@ -34,9 +35,12 @@ export function PickerView({ session }: { session: Session }) {
       </main>
       <footer className={styles.footer}>
         {selected ? (
-          <div className={local.chosen}>
-            <span className={local.chosenTitle}>{selected.title}</span>
-            <span className={local.chosenPath}>{taskBreadcrumb(selected)}</span>
+          <div className={local.chosenRow}>
+            <div className={local.chosen}>
+              <span className={local.chosenTitle}>{selected.title}</span>
+              <span className={local.chosenPath}>{taskBreadcrumb(selected)}</span>
+            </div>
+            <TaskStatus task={selected} placement="top" />
           </div>
         ) : (
           <div className={local.hint}>Choose a task to start the timer.</div>

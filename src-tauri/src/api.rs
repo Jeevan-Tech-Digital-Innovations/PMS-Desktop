@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::auth::Auth;
 use crate::config;
 use crate::error::{AppError, AppResult};
+use crate::idle_reason::{IdlePeriod, IdleSetup};
 use crate::time;
 use crate::types::BreakReason;
 
@@ -223,6 +224,16 @@ impl Api {
         parse_body(&self.send(|c| c.get(&url)).await?)
     }
 
+    /// A read the app can do without. Unlike `get`, its failure never marks the app offline and a 401 never refreshes
+    /// or ends the session: the caller just tries again later.
+    async fn get_optional(&self, path: &str) -> AppResult<Option<Value>> {
+        let (token, _) = self.auth.access_token().await?;
+        let resp = self.http.get(self.url(path)).bearer_auth(token).send().await.map_err(AppError::from)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(AppError::from)?;
+        if (200..300).contains(&status) { parse_body(&text) } else { Err(AppError::from_status(status, &text)) }
+    }
+
     async fn post(&self, path: &str, body: Option<Value>) -> AppResult<Option<Value>> {
         let url = self.url(path);
         let text = self
@@ -273,6 +284,41 @@ impl Api {
 
     pub async fn subtasks(&self, task_id: i64) -> AppResult<Vec<Value>> {
         Ok(self.get(&format!("/tasks/{task_id}/subtasks")).await?.map(as_list).unwrap_or_default())
+    }
+
+    /// One task (with `status`, `projectId` and its assignees).
+    pub async fn task(&self, task_id: i64) -> AppResult<Value> {
+        self.get(&format!("/tasks/{task_id}")).await?.map(unwrap_data).ok_or_else(|| AppError::server("Empty task response."))
+    }
+
+    /// Partial update: PMS-API leaves every field that is not sent unchanged. It also starts (`inprogress`) or ends
+    /// (see `TaskStatus::stops_timer`) the user's time log.
+    /// On a shared task, `for_user` names whose status changes (the API changes only that person's); `None` leaves
+    /// the body as `{status}`.
+    pub async fn set_task_status(&self, task_id: i64, status: &str, for_user: Option<&str>) -> AppResult<()> {
+        let body = match for_user {
+            Some(user) => json!({ "status": status, "statusUserId": user }),
+            None => json!({ "status": status }),
+        };
+        self.put(&format!("/tasks/{task_id}"), Some(body)).await.map(|_| ())
+    }
+
+    // ── Notifications (optional reads) ──
+
+    pub async fn unread_notifications(&self) -> AppResult<u64> {
+        let v = self.get_optional("/notifications/unread-count").await?.map(unwrap_data);
+        v.and_then(|v| v.get("unreadCount").and_then(|c| c.as_u64())).ok_or_else(|| AppError::server("Unexpected response from PMS."))
+    }
+
+    /// Every notification of the user, read ones included (the API has no paging here), so load it only when needed.
+    pub async fn notifications(&self) -> AppResult<Vec<Value>> {
+        match self.get_optional("/notifications").await?.map(unwrap_data) {
+            Some(Value::Object(mut m)) => match m.remove("notifications") {
+                Some(Value::Array(a)) => Ok(a),
+                _ => Err(AppError::server("Unexpected response from PMS.")),
+            },
+            _ => Err(AppError::server("Unexpected response from PMS.")),
+        }
     }
 
     // ── Time logs ──
@@ -391,9 +437,26 @@ impl Api {
         self.put(&format!("/tasks/time-logs/{time_log_id}/breaks/stop"), None).await.map(|_| ())
     }
 
-    pub async fn add_note(&self, time_log_id: i64, text: &str) -> AppResult<()> {
-        let body = json!({ "noteText": text });
-        self.post(&format!("/tasks/time-logs/{time_log_id}/notes"), Some(body)).await.map(|_| ())
+    // ── Reasons for idle time (the reads are optional: a failure is retried and touches nothing else) ──
+
+    pub async fn idle_setup(&self) -> AppResult<IdleSetup> {
+        let v = self.get_optional("/idle-periods/setup").await?.map(unwrap_data);
+        v.as_ref().and_then(IdleSetup::parse).ok_or_else(|| AppError::server("Unexpected response from PMS."))
+    }
+
+    /// Own idle time that still needs a reason, oldest first.
+    pub async fn idle_awaiting_reason(&self) -> AppResult<Vec<IdlePeriod>> {
+        let list = self.get_optional("/idle-periods/awaiting-reason").await?.map(as_list).unwrap_or_default();
+        Ok(list.iter().filter_map(IdlePeriod::parse).collect())
+    }
+
+    pub async fn submit_idle_reason(&self, id: i64, reason_type: &str, note: &str) -> AppResult<()> {
+        let body = json!({ "reasonType": reason_type, "note": note });
+        self.put(&format!("/idle-periods/{id}/reason"), Some(body)).await.map(|_| ())
+    }
+
+    pub async fn skip_idle_reason(&self, id: i64) -> AppResult<()> {
+        self.put(&format!("/idle-periods/{id}/skip"), None).await.map(|_| ())
     }
 
     // ── Tracking uploads ──

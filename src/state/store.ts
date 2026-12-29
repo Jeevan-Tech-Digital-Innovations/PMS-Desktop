@@ -1,5 +1,5 @@
 import { api, on, toAppError } from "../lib/backend";
-import type { AppError, AppInfo, IdleNoteMode, Session, TaskRef, TimerSnapshot, ToastKind } from "../lib/types";
+import type { AppError, AppInfo, IdleQuestion, IdleReasonType, Session, TaskRef, TaskStatusInfo, TaskStatusKey, TimerSnapshot, ToastKind } from "../lib/types";
 
 export const TOAST_MS = 3000;
 const MAX_TOASTS = 3;
@@ -20,7 +20,6 @@ export const STOPPED_TIMER: TimerSnapshot = {
 };
 
 export type Toast = { id: number; kind: ToastKind; message: string };
-export type IdlePrompt = { idleSeconds: number; note: Exclude<IdleNoteMode, "off"> };
 
 export type AppState = {
   /** First session/timer fetch finished. */
@@ -30,7 +29,8 @@ export type AppState = {
   timer: TimerSnapshot;
   appInfo: AppInfo | null;
   toasts: Toast[];
-  idle: IdlePrompt | null;
+  /** Idle time that needs a reason. */
+  idle: IdleQuestion | null;
   overtimePrompt: boolean;
   /** User asked for the task picker while a timer is running. */
   pickerOpen: boolean;
@@ -94,12 +94,7 @@ export class AppStore {
         if (!s) this.set({ timer: STOPPED_TIMER, idle: null, overtimePrompt: false, pickerOpen: false });
       }),
     );
-    void reg(
-      on("idle:started", (p) => {
-        if (this.visible() && p.note !== "off") this.set({ idle: { idleSeconds: p.idleSeconds, note: p.note } });
-      }),
-    );
-    void reg(on("idle:ended", () => this.set({ idle: null })));
+    void reg(on("idle:question", (q) => this.set({ idle: q })));
     void reg(
       on("overtime:prompt", () => {
         if (this.visible()) this.set({ overtimePrompt: true });
@@ -113,6 +108,8 @@ export class AppStore {
     void reg(on("navigate", (n) => this.set({ pickerOpen: n.to === "picker" })));
 
     void this.load();
+    // It may have been asked before this window was listening.
+    void api.getIdleQuestion().then((q) => q && !this.disposed && this.set({ idle: q }), () => undefined);
 
     return () => {
       stopped = true;
@@ -147,7 +144,6 @@ export class AppStore {
       patch.pickerOpen = false;
       patch.overtimePrompt = false;
     }
-    if (snap.state !== "idle") patch.idle = null;
     this.set(patch);
   }
 
@@ -234,14 +230,34 @@ export class AppStore {
   startBreak = (reasonId: string) => this.timerCommand(() => api.startBreak(reasonId));
   endBreak = () => this.timerCommand(() => api.endBreak());
 
-  async submitIdleNote(text: string): Promise<Result> {
-    const res = await this.guarded(() => api.submitIdleNote(text));
-    if (res.ok) this.set({ idle: null });
+  /** The timer may start or stop with the status; that arrives as `timer:changed`. */
+  async setTaskStatus(task: TaskRef, status: TaskStatusKey): Promise<Result<TaskStatusInfo>> {
+    const res = await this.guarded(() => api.setTaskStatus(task, status));
+    if (!res.ok) return res;
+    const { timer } = this.state;
+    if (status === "inprogress") this.set({ pickerOpen: false });
+    if (res.value.status !== "review") this.pushToast("success", `Task status: ${res.value.label}`);
+    else if (timer.state !== "stopped" && timer.task?.taskId === task.taskId)
+      this.pushToast("success", "Submitted for review. Your timer is still running.");
+    else this.pushToast("success", "Submitted for review");
     return res;
   }
 
-  /** Close the idle sheet without a note (only offered when the note is optional). */
-  skipIdleNote = (): void => this.set({ idle: null });
+  async submitIdleReason(id: number, reasonType: IdleReasonType, note: string): Promise<Result<IdleQuestion | null>> {
+    const res = await this.guarded(() => api.submitIdleReason(id, reasonType, note));
+    if (res.ok) {
+      this.set({ idle: res.value });
+      this.pushToast("success", "Reason sent for review");
+    }
+    return res;
+  }
+
+  /** Only offered when a reason is not mandatory. */
+  async skipIdleReason(id: number): Promise<Result<IdleQuestion | null>> {
+    const res = await this.guarded(() => api.skipIdleReason(id));
+    if (res.ok) this.set({ idle: res.value });
+    return res;
+  }
 
   async overtimeDecision(continueOvertime: boolean): Promise<Result<TimerSnapshot>> {
     this.set({ overtimePrompt: false });

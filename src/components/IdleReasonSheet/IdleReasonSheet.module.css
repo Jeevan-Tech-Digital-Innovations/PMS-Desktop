@@ -25,3 +25,22 @@
   box-shadow: var(--shadow-focus);
   outline: none;
 }
+
+.reasons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-3);
+  padding: 0;
+  border: 0;
+}
+
+.reason {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.reason input {
+  accent-color: var(--c-accent);
+}

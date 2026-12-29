@@ -80,7 +80,7 @@ describe("lists that failed while offline", () => {
 
     flaky.restore();
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("option", { name: /Internal Operations/ })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "Acme Pvt Ltd" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
