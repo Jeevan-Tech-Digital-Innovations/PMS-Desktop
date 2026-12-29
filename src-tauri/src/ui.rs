@@ -40,7 +40,7 @@ impl Ui {
         }
     }
 
-    /// UI prompts (`idle:started`, `overtime:prompt`, …): visible mode only.
+    /// UI prompts (`overtime:prompt`): visible mode only.
     pub fn prompt<S: Serialize + Clone>(&self, event: &str, payload: S) {
         if !self.silent() {
             self.emit(event, payload);

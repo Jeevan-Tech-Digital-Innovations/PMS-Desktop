@@ -1,0 +1,47 @@
+.pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.button {
+  cursor: pointer;
+}
+
+.button:hover {
+  filter: brightness(1.08);
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.teal {
+  background: var(--c-accent-soft);
+  color: var(--c-accent);
+}
+
+.amber {
+  background: var(--c-yellow-soft);
+  color: var(--c-yellow-dark);
+}
+
+.green {
+  background: var(--c-success-soft);
+  color: var(--c-success-dark);
+}
+
+.grey {
+  background: var(--c-grey-soft);
+  color: var(--c-grey-dark);
+}

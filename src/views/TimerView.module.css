@@ -44,6 +44,16 @@
   white-space: nowrap;
 }
 
+.taskStatus {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 26px;
+  margin-top: var(--sp-1);
+  color: var(--c-text-3);
+  font-size: var(--fs-sm);
+}
+
 .clock {
   padding: var(--sp-2) 0;
   font-size: var(--fs-timer);

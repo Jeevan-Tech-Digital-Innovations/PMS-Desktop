@@ -1,4 +1,11 @@
+.chosenRow {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
 .chosen {
+  flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
