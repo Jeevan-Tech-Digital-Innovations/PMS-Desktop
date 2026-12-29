@@ -74,7 +74,13 @@ returns `403 error code: 1010` for library default user agents.
   running), the value is held in memory for this run only and the employee signs in again next start; the refresh token
   is never written to a file. The device id (not a secret) also gets a file copy in the data folder in that case. The
   access token is kept in memory.
-- Refresh 60 s before expiry, and once on any 401 from PMS-API (then retry the call once). If refresh returns 400/401/403, sign out.
+- Refresh 60 s before expiry, and once on any 401 from PMS-API (then retry the call once). Sign out only when Axis
+  itself rejects the refresh token (400/403 with a JSON body, or 401). HTML pages and Cloudflare blocks (captive portal,
+  proxy, firewall) and every other status keep the session and are retried.
+- If the session cannot be restored because the network is not there yet, `TimerSnapshot.restoring` is true and the
+  window shows "Waiting for connection" instead of the sign-in form. The restore is retried every 5 s.
+- While offline, the reachability of PMS-API is probed every 5 s; when it answers, the timer re-syncs, the offline
+  queue is sent at once and failed lists reload. `retry_connection` does the same on demand.
 
 ## 3. PMS-API calls used (`{API}` = `PMS_API_URL`; JSON camelCase; Bearer access token)
 
@@ -82,7 +88,7 @@ Response shapes: see `src-tauri/src/api.rs`; many wrap data in `{data: ...}`.
 
 | Purpose | Call |
 |---|---|
-| Profile + tracking settings | `GET /employees/me` → `data.{screenshotTimer ("5min."/"10min."/"15min."), screenshotBlur ("On"/"Off"), screenshotNotifications ("Enable"/"Disable"), trackAppsUrls ("OFF"/"Track Apps only"/"Track URLs only"/"Track Apps & URLs both"), idleNotesSetting, trackingScenario ("Visible"/"Silent")}` |
+| Profile + tracking settings | `GET /employees/me` → `data.{screenshotTimer ("5min."/"10min."/"15min."), screenshotBlur ("On"/"Off"), screenshotNotifications ("Enable"/"Disable"), trackAppsUrls ("OFF"/"Track Apps only"/"Track URLs only"/"Track Apps & URLs both"), trackingScenario ("Visible"/"Silent")}` |
 | Projects (assigned) | `GET /projects` |
 | Tasks of a project | `GET /projects/{projectId}/tasks` |
 | Sub-tasks (also sub-sub) | `GET /tasks/{taskId}/subtasks` |
@@ -94,7 +100,8 @@ Response shapes: see `src-tauri/src/api.rs`; many wrap data in `{data: ...}`.
 | Recent tasks | `GET /tasks/time-logs` (latest distinct tasks) |
 | Heartbeat (**required**: server ends timers with no heartbeat for 5 min, ending the log at the last heartbeat) | `PUT /tasks/time-logs/{timeLogId}/heartbeat` every 30 s |
 | Breaks | `GET /breaks/reasons`, `POST /tasks/time-logs/{timeLogId}/breaks/start` `{breakReasonId}`, `PUT /tasks/time-logs/{timeLogId}/breaks/stop` |
-| Idle note | `POST /tasks/time-logs/{timeLogId}/notes` `{noteText}` (1–120 chars) |
+| Review / completed alerts | `GET /notifications/unread-count` every 30 s → `{unreadCount}`; `GET /notifications` → `{notifications: [{id, notificationType, message, senderName, isRead}]}` only when the count changed (or every 10 min while something is unread) |
+| Reasons for idle time | `GET /idle-periods/setup`, `GET /idle-periods/awaiting-reason`, `PUT /idle-periods/{id}/reason` `{reasonType, note}`, `PUT /idle-periods/{id}/skip` |
 | Screenshot | `POST /screenshots/upload/{timeLogId}` multipart: `file` (JPEG), `capturedAt`, `keyboardActivityPercent`, `mouseActivityPercent`, `activeWindowTitle` |
 | App usage | `POST /activity/apps/bulk` `[{appName, url, startTime, endTime, durationSeconds, timeLogId}]` |
 
@@ -116,7 +123,8 @@ type Company   = { tenantId: string; name: string; status: string };
 type Session   = { user: { id: string; email: string; displayName: string; avatarUrl?: string };
                    companies: Company[]; activeTenantId: string;
                    trackingMode: "visible" | "silent"; firstRunNoticeAccepted: boolean };
-type Project   = { id: number; name: string; clientName?: string };
+type Project   = { id: number; name: string; clientName?: string; clientId?: number };
+type TaskStatusInfo = { status: TaskStatusKey; label: string; options: { status: TaskStatusKey; label: string }[] };
 type TaskNode  = { id: number; title: string; status?: string; hasChildren: boolean };
 type TaskRef   = { taskId: number; title: string; projectId: number; projectName: string; path: string[] }; // path = breadcrumb titles
 type BreakReason = { id: string; reasonText: string; durationLimitMinutes?: number };
@@ -130,6 +138,7 @@ type TimerSnapshot = {
   breakInfo: { reasonText: string; limitSeconds: number | null; startedAt: string } | null;
   queued: number;                     // items waiting in the offline queue
   online: boolean;
+  restoring: boolean;                 // stored session waiting for the network (not signed out)
 };
 ```
 
@@ -145,13 +154,18 @@ type TimerSnapshot = {
 | `list_subtasks` | `{ taskId }` | `TaskNode[]` |
 | `search_tasks` | `{ query }` | `TaskRef[]` (searches a cached index of all assigned tasks, max 30) |
 | `recent_tasks` | – | `TaskRef[]` (max 5) |
+| `get_task_status` | `{ taskId }` | `TaskStatusInfo` |
+| `set_task_status` | `{ task: TaskRef, status }` | `TaskStatusInfo` (see "Task status" below) |
 | `get_timer` | – | `TimerSnapshot` |
+| `retry_connection` | – | `TimerSnapshot` (probe the server and re-sync now) |
 | `start_timer` | `{ task: TaskRef }` | `TimerSnapshot` (stops any running log first) |
 | `pause_timer` / `resume_timer` / `away_timer` / `stop_timer` | – | `TimerSnapshot` |
 | `list_break_reasons` | – | `BreakReason[]` |
 | `start_break` | `{ reasonId }` | `TimerSnapshot` |
 | `end_break` | – | `TimerSnapshot` |
-| `submit_idle_note` | `{ text }` | `void` |
+| `get_idle_question` | – | `{ mandatory, since, periods: { id, taskName, startTime, endTime, durationSeconds }[] } \| null` |
+| `submit_idle_reason` | `{ id; reasonType: "MEETING" \| "CALL" \| "OFFLINE_WORK" \| "OTHER"; note }` (note 1–500 characters) | same as `get_idle_question` |
+| `skip_idle_reason` | `{ id }` (only when not mandatory) | same as `get_idle_question` |
 | `overtime_decision` | `{ continueOvertime: boolean }` | `TimerSnapshot` |
 | `open_pms_web` | – | `void` |
 | `app_info` | – | `{ version: string; platform: "windows" \| "linux" \| "macos"; apiUrl: string; dev: boolean; linuxSession: "x11" \| "wayland" \| null }` |
@@ -160,14 +174,26 @@ type TimerSnapshot = {
 screen shows a one-time dismissible notice (UI-only flag in `localStorage`): "For full tracking on Ubuntu, choose
 “Ubuntu on Xorg” at the login screen (gear icon)."
 
+**Client drop-down.** The picker goes Client → Project → Task → Sub-task. Clients come from the assigned projects
+(`clientCompanyId`, else the client's name); projects without one are under "No client". A single client is preselected.
+
+**Task status** (`task_status.rs`, the rules of PMS web; PMS-API does not check them). Members: Open Task / Re-assigned →
+In Progress → Review, on their own tasks. Admins, managers, leads and PMs (`roles.pms` from Axis): any of In Progress,
+Review, Completed, On Hold, Open Task. The task's creator who is not one of those may also Completed and Open Task (agreed
+with the PMS-API team, 2026-12-28). Re-assign needs a reason and an assignee: web only. In Progress needs a started
+project. On a shared task (several assignees) the change is to the signed-in person's own status only, sent as
+`{status, statusUserId}`; someone who is not an assignee gets no options there. A refused change (403) is shown as its message. `PUT /tasks/{id}` with only `{status}` also changes the server's time log: In Progress starts it (we call
+`start` instead, which sets the status), Completed / On Hold / Open Task end **every** open log of the user, so these are
+refused (`busy`) while the timer runs on another task, and stop the local timer when it runs on this one. Review leaves
+the timer running.
+
 ## 5. Events (`listen`)
 
 | Event | Payload | When |
 |---|---|---|
 | `timer:changed` | `TimerSnapshot` | any state change, and every 1 s while running (UI never counts time itself) |
 | `session:changed` | `Session \| null` | sign in/out, company switch, forced sign-out |
-| `idle:started` | `{ idleSeconds: number; note: "off" \| "optional" \| "mandatory" }` | 5 min without input (visible mode only shows UI) |
-| `idle:ended` | `{ resumed: boolean }` | input returned |
+| `idle:question` | result of `get_idle_question` | idle time needs a reason, or the question changed or closed |
 | `overtime:prompt` | `{}` | 8 h of work reached (visible mode) |
 | `toast` | `{ kind: "info" \| "success" \| "warning" \| "error"; message: string }` | short feedback |
 | `navigate` | `{ to: "picker" \| "timer" }` | tray "Choose another task…" |
@@ -175,9 +201,13 @@ screen shows a one-time dismissible notice (UI-only flag in `localStorage`): "Fo
 ## 6. Rules carried over from the Electron app (keep exactly)
 
 - **Idle:** no keyboard/mouse input for 5 min (system idle time) → transition `IDLE` on the server and subtract those 5 min
-  from work time; show the idle note per `idleNotesSetting` (match case-insensitively: "disabled" → off, contains
-  "not mandatory" → optional, "mandatory" → mandatory). Input returns → transition `ACTIVE_PRODUCTIVE` (if that fails, start a
-  new log on the same task) and toast "Tracking resumed". 60 min idle → stop the timer and notify.
+  from work time. Input returns → transition `ACTIVE_PRODUCTIVE` (if that fails, start a
+  new log on the same task) and toast "Tracking resumed". 60 min idle (counted from the last input) → stop the timer and notify.
+- **Reason for idle time** (`idle_reason.rs`, API guide: PMS-API `docs/idle-time-reasons.md`): settings from
+  `GET /idle-periods/setup`, read once per idle time. One second after `thresholdMinutes` without input the question opens and
+  stays open. After the idle time ended (however it ended) `GET /idle-periods/awaiting-reason` gives its period, tried for up
+  to 6 s; also checked at start, after sign-in and when the network returns. A failure is retried every 30 s and touches
+  neither the timer nor the session. No questions in silent mode, or when the API has no such endpoint.
 - **Breaks:** reasons from the API with `durationLimitMinutes`; fallback limit by name (tea/coffee/snack 15 min,
   lunch/dinner/meal 30 min); warn once when the limit passes. Capture and idle detection pause during a break.
 - **Overtime:** at 8 h of work → prompt "Continue as overtime?" → `OVERTIME` transition, or stop.
@@ -254,12 +284,22 @@ Platform sources:
 - Screenshots, app usage, activity samples and idle detection run only in `working`. Work time accrues in `working` and
   `paused` (the server counts `PRODUCTIVE_PAUSE` as productive), break time in `break`, nothing in `away` / `idle`.
 
+### Review and completed alerts (`alerts.rs`)
+
+PMS-API stores a notification for the project manager and the task's creator when someone else moves a task to Review
+(`REVIEW`) or Completed (`COMPLETED`). The app shows those two types as desktop notifications; all others stay web-only.
+
+- Each is shown once: the highest id handled is kept per user + company in `<app data>/alerts-seen.json`. The first check of
+  an account only sets the starting point. More than two at once become one summary.
+- Read-only: nothing is marked as read. No `op` lock, and a failed check never marks the app offline or touches the session.
+- Not in silent mode. The user's notification switches in PMS web apply, because PMS-API then stores nothing.
+
 ## 8. Tracking mode
 
 | | Visible | Silent |
 |---|---|---|
 | Window | Opens on tray click and at start-up when signed out | Opens only from the tray |
-| Notifications / toasts / idle note / overtime prompt | Yes | None (idle rules still apply silently; overtime continues as overtime) |
+| Notifications / toasts / idle reason / overtime prompt | Yes | None (idle rules still apply silently; overtime continues as overtime) |
 | Task choice | Employee picks | Employee picks (no auto-start) |
 | Tray | Full menu | Same icon, short menu: Open, Pause/Stop, About, Quit |
 | First sign-in | One-time notice: "This computer's activity (screenshots, apps and idle time) is tracked by your company while a timer runs." Must be accepted. | Same |

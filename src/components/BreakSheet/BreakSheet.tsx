@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, toAppError } from "../../lib/backend";
 import type { BreakReason } from "../../lib/types";
-import { useStore } from "../../state/StoreProvider";
+import { useAppState, useStore } from "../../state/StoreProvider";
 import { Button } from "../Button/Button";
 import { SearchField } from "../SearchField/SearchField";
 import { Sheet } from "../Sheet/Sheet";
@@ -15,9 +15,12 @@ export function BreakSheet({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [starting, setStarting] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const online = useAppState((s) => s.timer.online);
 
   useEffect(() => {
     let live = true;
+    setError(null);
     api
       .listBreakReasons()
       .then((r) => live && setReasons(r))
@@ -25,7 +28,7 @@ export function BreakSheet({ onClose }: { onClose: () => void }) {
     return () => {
       live = false;
     };
-  }, []);
+  }, [attempt, online]);
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -45,7 +48,7 @@ export function BreakSheet({ onClose }: { onClose: () => void }) {
         <SearchField label="Find a reason" placeholder="Find a reason…" value={query} onChange={setQuery} />
         {error && (
           <div className={styles.error} role="alert">
-            {error}
+            {error} <Button onClick={() => setAttempt((n) => n + 1)}>Retry</Button>
           </div>
         )}
         {!reasons && !error && (

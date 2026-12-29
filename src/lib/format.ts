@@ -28,6 +28,15 @@ export function formatDuration(seconds: number): string {
   return h > 0 ? `${h}h ${pad2(m)}m` : `${m}m`;
 }
 
+/** "10:15 AM" today, "28 Dec, 10:15 AM" on another day. */
+export function formatMoment(iso: string): string {
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) return "";
+  const time = t.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (t.toDateString() === new Date().toDateString()) return time;
+  return `${t.toLocaleDateString([], { day: "numeric", month: "short" })}, ${time}`;
+}
+
 /** "Anita Rao" -> "AR"; "anita.rao@acme.com" -> "AR"; "" -> "?" */
 export function initials(name: string): string {
   const base = name.includes("@") ? name.split("@")[0] : name;

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::auth::Auth;
 use crate::config;
 use crate::error::{AppError, AppResult};
+use crate::idle_reason::{IdlePeriod, IdleSetup};
 use crate::time;
 use crate::types::BreakReason;
 
@@ -20,6 +21,9 @@ pub fn build_client() -> reqwest::Client {
         .user_agent(config::user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(45))
+        // Connections die silently during sleep or a Wi-Fi change; do not keep reusing them.
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
         .build()
         .expect("HTTP client")
 }
@@ -120,15 +124,38 @@ pub struct Api {
     base: std::sync::RwLock<String>,
     auth: Arc<Auth>,
     online: AtomicBool,
+    recovered: tokio::sync::Notify,
 }
 
 impl Api {
     pub fn new(http: reqwest::Client, base: String, auth: Arc<Auth>) -> Self {
-        Self { http, base: std::sync::RwLock::new(base), auth, online: AtomicBool::new(true) }
+        Self { http, base: std::sync::RwLock::new(base), auth, online: AtomicBool::new(true), recovered: tokio::sync::Notify::new() }
     }
 
     pub fn is_online(&self) -> bool {
         self.online.load(Ordering::Relaxed)
+    }
+
+    fn set_online(&self, online: bool) {
+        if !self.online.swap(online, Ordering::Relaxed) && online {
+            log::info!("PMS is reachable again");
+            self.recovered.notify_waiters();
+        }
+    }
+
+    /// Resolves the next time the connection comes back.
+    pub async fn recovered(&self) {
+        self.recovered.notified().await;
+    }
+
+    /// Cheap reachability check used while offline: any HTTP answer (a 401 included) means the network is back.
+    pub async fn probe(&self) -> bool {
+        let url = self.url("/tasks/time-logs/active");
+        let reachable = self.http.get(url).timeout(Duration::from_secs(8)).send().await.is_ok();
+        if reachable {
+            self.set_online(true);
+        }
+        reachable
     }
 
     pub fn base(&self) -> String {
@@ -158,7 +185,7 @@ impl Api {
         let res = build(&self.http).bearer_auth(token).send().await;
         match res {
             Ok(resp) => {
-                self.online.store(true, Ordering::Relaxed);
+                self.set_online(true);
                 let status = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
                 Ok((status, text))
@@ -166,7 +193,7 @@ impl Api {
             Err(e) => {
                 let err = AppError::from(e);
                 if err.code == crate::error::ErrorCode::Offline {
-                    self.online.store(false, Ordering::Relaxed);
+                    self.set_online(false);
                 }
                 Err(err)
             }
@@ -195,6 +222,16 @@ impl Api {
     async fn get(&self, path: &str) -> AppResult<Option<Value>> {
         let url = self.url(path);
         parse_body(&self.send(|c| c.get(&url)).await?)
+    }
+
+    /// A read the app can do without. Unlike `get`, its failure never marks the app offline and a 401 never refreshes
+    /// or ends the session: the caller just tries again later.
+    async fn get_optional(&self, path: &str) -> AppResult<Option<Value>> {
+        let (token, _) = self.auth.access_token().await?;
+        let resp = self.http.get(self.url(path)).bearer_auth(token).send().await.map_err(AppError::from)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(AppError::from)?;
+        if (200..300).contains(&status) { parse_body(&text) } else { Err(AppError::from_status(status, &text)) }
     }
 
     async fn post(&self, path: &str, body: Option<Value>) -> AppResult<Option<Value>> {
@@ -247,6 +284,41 @@ impl Api {
 
     pub async fn subtasks(&self, task_id: i64) -> AppResult<Vec<Value>> {
         Ok(self.get(&format!("/tasks/{task_id}/subtasks")).await?.map(as_list).unwrap_or_default())
+    }
+
+    /// One task (with `status`, `projectId` and its assignees).
+    pub async fn task(&self, task_id: i64) -> AppResult<Value> {
+        self.get(&format!("/tasks/{task_id}")).await?.map(unwrap_data).ok_or_else(|| AppError::server("Empty task response."))
+    }
+
+    /// Partial update: PMS-API leaves every field that is not sent unchanged. It also starts (`inprogress`) or ends
+    /// (see `TaskStatus::stops_timer`) the user's time log.
+    /// On a shared task, `for_user` names whose status changes (the API changes only that person's); `None` leaves
+    /// the body as `{status}`.
+    pub async fn set_task_status(&self, task_id: i64, status: &str, for_user: Option<&str>) -> AppResult<()> {
+        let body = match for_user {
+            Some(user) => json!({ "status": status, "statusUserId": user }),
+            None => json!({ "status": status }),
+        };
+        self.put(&format!("/tasks/{task_id}"), Some(body)).await.map(|_| ())
+    }
+
+    // ── Notifications (optional reads) ──
+
+    pub async fn unread_notifications(&self) -> AppResult<u64> {
+        let v = self.get_optional("/notifications/unread-count").await?.map(unwrap_data);
+        v.and_then(|v| v.get("unreadCount").and_then(|c| c.as_u64())).ok_or_else(|| AppError::server("Unexpected response from PMS."))
+    }
+
+    /// Every notification of the user, read ones included (the API has no paging here), so load it only when needed.
+    pub async fn notifications(&self) -> AppResult<Vec<Value>> {
+        match self.get_optional("/notifications").await?.map(unwrap_data) {
+            Some(Value::Object(mut m)) => match m.remove("notifications") {
+                Some(Value::Array(a)) => Ok(a),
+                _ => Err(AppError::server("Unexpected response from PMS.")),
+            },
+            _ => Err(AppError::server("Unexpected response from PMS.")),
+        }
     }
 
     // ── Time logs ──
@@ -365,9 +437,26 @@ impl Api {
         self.put(&format!("/tasks/time-logs/{time_log_id}/breaks/stop"), None).await.map(|_| ())
     }
 
-    pub async fn add_note(&self, time_log_id: i64, text: &str) -> AppResult<()> {
-        let body = json!({ "noteText": text });
-        self.post(&format!("/tasks/time-logs/{time_log_id}/notes"), Some(body)).await.map(|_| ())
+    // ── Reasons for idle time (the reads are optional: a failure is retried and touches nothing else) ──
+
+    pub async fn idle_setup(&self) -> AppResult<IdleSetup> {
+        let v = self.get_optional("/idle-periods/setup").await?.map(unwrap_data);
+        v.as_ref().and_then(IdleSetup::parse).ok_or_else(|| AppError::server("Unexpected response from PMS."))
+    }
+
+    /// Own idle time that still needs a reason, oldest first.
+    pub async fn idle_awaiting_reason(&self) -> AppResult<Vec<IdlePeriod>> {
+        let list = self.get_optional("/idle-periods/awaiting-reason").await?.map(as_list).unwrap_or_default();
+        Ok(list.iter().filter_map(IdlePeriod::parse).collect())
+    }
+
+    pub async fn submit_idle_reason(&self, id: i64, reason_type: &str, note: &str) -> AppResult<()> {
+        let body = json!({ "reasonType": reason_type, "note": note });
+        self.put(&format!("/idle-periods/{id}/reason"), Some(body)).await.map(|_| ())
+    }
+
+    pub async fn skip_idle_reason(&self, id: i64) -> AppResult<()> {
+        self.put(&format!("/idle-periods/{id}/skip"), None).await.map(|_| ())
     }
 
     // ── Tracking uploads ──
@@ -473,6 +562,55 @@ mod tests {
         assert!(r.is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
         drop(l);
+    }
+
+    fn closed_base() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        format!("http://{addr}/api/v1")
+    }
+
+    #[tokio::test]
+    async fn any_http_answer_means_the_network_is_back() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/api/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let api = test_api(base);
+        api.set_online(false);
+        assert!(api.probe().await);
+        assert!(api.is_online());
+    }
+
+    #[tokio::test]
+    async fn probe_stays_offline_without_network() {
+        let api = test_api(closed_base());
+        api.set_online(false);
+        assert!(!api.probe().await);
+        assert!(!api.is_online());
+    }
+
+    #[tokio::test]
+    async fn waiters_wake_when_the_connection_returns() {
+        let api = Arc::new(test_api(closed_base()));
+        let waiter = {
+            let api = api.clone();
+            tokio::spawn(async move { api.recovered().await })
+        };
+        // Let the waiter register before the connection changes.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        api.set_online(false);
+        api.set_online(true);
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("woken").expect("task ok");
     }
 
     #[test]

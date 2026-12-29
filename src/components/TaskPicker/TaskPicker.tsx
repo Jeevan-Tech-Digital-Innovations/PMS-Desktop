@@ -16,17 +16,25 @@ type Props = {
   /** One click on a recent task starts it. */
   onStartRecent: (task: TaskRef) => void;
   disabled?: boolean;
+  /** Lists that failed to load are fetched again when this turns true. */
+  online?: boolean;
 };
 
 type SearchState = { status: "idle" | "loading" | "done" | "error"; results: TaskRef[]; error?: string };
 
-export function TaskPicker({ onSelect, onStartRecent, disabled }: Props) {
+export function TaskPicker({ onSelect, onStartRecent, disabled, online = true }: Props) {
   const cascade = useCascade();
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState<SearchState>({ status: "idle", results: [] });
   const [picked, setPicked] = useState<TaskRef | null>(null);
   const [recent, setRecent] = useState<TaskRef[]>([]);
   const baseId = useId();
+  const { retry } = cascade;
+
+  // The connection is back: repeat whatever failed while it was away.
+  useEffect(() => {
+    if (online) retry();
+  }, [online, retry]);
 
   const searching = query.trim().length > 0;
 
@@ -39,7 +47,7 @@ export function TaskPicker({ onSelect, onStartRecent, disabled }: Props) {
     return () => {
       live = false;
     };
-  }, []);
+  }, [online]);
 
   // Debounced search; a newer query makes the older response irrelevant.
   useEffect(() => {
@@ -60,7 +68,7 @@ export function TaskPicker({ onSelect, onStartRecent, disabled }: Props) {
       live = false;
       clearTimeout(handle);
     };
-  }, [query]);
+  }, [query, online]);
 
   const chosen = searching ? picked : cascade.task;
   const chosenId = chosen?.taskId ?? null;
@@ -105,18 +113,34 @@ export function TaskPicker({ onSelect, onStartRecent, disabled }: Props) {
       ) : (
         <>
           <section className={styles.cascade} aria-label="Choose a task">
+            <Field id={`${baseId}-client`} label="Client">
+              <select
+                id={`${baseId}-client`}
+                className={styles.select}
+                value={cascade.clientKey ?? ""}
+                disabled={disabled}
+                onChange={(e) => cascade.selectClient(e.target.value || null)}
+              >
+                <option value="">Select a client…</option>
+                {cascade.clients.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <Field id={`${baseId}-project`} label="Project">
               <select
                 id={`${baseId}-project`}
                 className={styles.select}
                 value={cascade.projectId ?? ""}
-                disabled={disabled}
+                disabled={disabled || cascade.clientKey === null}
                 onChange={(e) => cascade.selectProject(e.target.value ? Number(e.target.value) : null)}
               >
                 <option value="">Select a project…</option>
                 {cascade.projects.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.clientName ? `${p.name} (${p.clientName})` : p.name}
+                    {p.name}
                   </option>
                 ))}
               </select>
@@ -144,7 +168,14 @@ export function TaskPicker({ onSelect, onStartRecent, disabled }: Props) {
                 <Spinner label="Loading" />
               </div>
             )}
-            {cascade.error && <div className={styles.error} role="alert">{cascade.error}</div>}
+            {cascade.error && (
+              <div className={styles.error} role="alert">
+                {cascade.error}{" "}
+                <button type="button" className={styles.retry} onClick={retry}>
+                  Retry
+                </button>
+              </div>
+            )}
           </section>
 
           {recent.length > 0 && (

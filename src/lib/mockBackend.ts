@@ -8,11 +8,13 @@ import type {
   Company,
   EventName,
   Events,
-  IdleNoteMode,
+  IdleQuestion,
   Project,
   Session,
   TaskNode,
   TaskRef,
+  TaskStatusInfo,
+  TaskStatusKey,
   TimerSnapshot,
   ToastKind,
 } from "./types";
@@ -26,13 +28,14 @@ import type {
  */
 
 type Node = { id: number; title: string; status?: string; children?: Node[] };
-type MockProject = { id: number; name: string; clientName?: string; tasks: Node[] };
+type MockProject = { id: number; name: string; clientName?: string; clientId?: number; tasks: Node[] };
 
 const PROJECTS: MockProject[] = [
   {
     id: 1,
     name: "Website Redesign",
     clientName: "Acme Pvt Ltd",
+    clientId: 11,
     tasks: [
       {
         id: 101,
@@ -58,6 +61,7 @@ const PROJECTS: MockProject[] = [
     id: 2,
     name: "Mobile App",
     clientName: "Globex",
+    clientId: 12,
     tasks: [
       {
         id: 201,
@@ -124,7 +128,26 @@ const toNode = (n: Node): TaskNode => ({
   hasChildren: (n.children?.length ?? 0) > 0,
 });
 
+const STATUS_LABEL: Record<TaskStatusKey, string> = {
+  opentask: "Open Task",
+  inprogress: "In Progress",
+  review: "Review",
+  completed: "Completed",
+  onhold: "On Hold",
+  "re-assigned": "Re-assigned",
+  archived: "Archived",
+};
+
+/** Same rules as `task_status.rs`. */
+function nextStatuses(current: TaskStatusKey, admin: boolean): TaskStatusKey[] {
+  if (admin) return (["inprogress", "review", "completed", "onhold", "opentask"] as TaskStatusKey[]).filter((s) => s !== current);
+  if (current === "opentask" || current === "re-assigned") return ["inprogress"];
+  return current === "inprogress" ? ["review"] : [];
+}
+
 export type MockOptions = {
+  /** PMS admin / manager: may complete, hold and reopen tasks. Default false (member). */
+  admin?: boolean;
   /** Start already signed in. Default false. */
   signedIn?: boolean;
   /** First-run notice already accepted. Default true once signed in via `signedIn`, else false. */
@@ -150,6 +173,7 @@ const IDLE_TIMER: TimerSnapshot = {
   breakInfo: null,
   queued: 0,
   online: true,
+  restoring: false,
 };
 
 export class MockBackend implements Backend {
@@ -163,8 +187,13 @@ export class MockBackend implements Backend {
     .reverse();
   private opts: Required<Pick<MockOptions, "latencyMs" | "trackingMode" | "linuxSession">>;
   private noticeAccepted: boolean;
-  /** Notes submitted through `submit_idle_note` (inspectable in tests). */
-  readonly idleNotes: string[] = [];
+  private admin: boolean;
+  private statuses = new Map<number, TaskStatusKey>();
+  private idle: IdleQuestion | null = null;
+  private nextIdleId = 1;
+  /** Answers sent through `submit_idle_reason` / `skip_idle_reason` (inspectable in tests). */
+  readonly idleAnswers: Commands["submit_idle_reason"][0][] = [];
+  readonly idleSkipped: number[] = [];
 
   constructor(options: MockOptions = {}) {
     this.opts = {
@@ -172,6 +201,7 @@ export class MockBackend implements Backend {
       trackingMode: options.trackingMode ?? "visible",
       linuxSession: options.linuxSession ?? null,
     };
+    this.admin = options.admin ?? false;
     this.noticeAccepted = options.noticeAccepted ?? options.signedIn === true;
     this.session = options.signedIn ? this.makeSession("anita.rao@acme.com") : null;
     if (options.autoTick) this.interval = setInterval(() => this.tick(), 1000);
@@ -219,23 +249,34 @@ export class MockBackend implements Backend {
     this.emitTimer();
   }
 
+  setRestoring(restoring: boolean): void {
+    this.timer.restoring = restoring;
+    this.emitTimer();
+  }
+
   setOnline(online: boolean): void {
     this.timer.online = online;
     this.timer.queued = online ? 0 : this.timer.queued || 3;
     this.emitTimer();
   }
 
-  triggerIdle(note: IdleNoteMode = "optional"): void {
+  /** Idle, with the question open as after 15 minutes. `null`: idle for less than that, no question. */
+  triggerIdle(mandatory: boolean | null = false): void {
     if (this.timer.state === "stopped") return;
     this.timer.state = "idle";
     this.emitTimer();
-    if (this.opts.trackingMode === "visible") this.emit("idle:started", { idleSeconds: 300, note });
+    if (this.opts.trackingMode === "visible" && mandatory !== null)
+      this.setIdle({ mandatory, since: new Date(Date.now() - 901_000).toISOString(), periods: this.idle?.periods ?? [] });
   }
 
   endIdle(resumed = true): void {
     if (this.timer.state === "idle" && resumed) this.timer.state = "working";
+    if (this.idle?.since) {
+      const period = { id: this.nextIdleId++, taskName: this.timer.task?.title ?? null, startTime: this.idle.since, endTime: new Date().toISOString(), durationSeconds: 901 };
+      this.setIdle({ ...this.idle, since: null, periods: [...this.idle.periods, period] });
+    }
+    // Like the app, which sends the timer every second: this must not close the question.
     this.emitTimer();
-    this.emit("idle:ended", { resumed });
     if (resumed) this.emit("toast", { kind: "info", message: "Tracking resumed" });
   }
 
@@ -262,6 +303,17 @@ export class MockBackend implements Backend {
 
   private emit<K extends EventName>(event: K, payload: Events[K]): void {
     this.listeners.get(event)?.forEach((fn) => (fn as (p: Events[K]) => void)(payload));
+  }
+
+  private setIdle(q: IdleQuestion | null): IdleQuestion | null {
+    this.idle = q;
+    this.emit("idle:question", q);
+    return q;
+  }
+
+  private answerIdle(id: number): IdleQuestion | null {
+    const periods = this.idle?.periods.filter((p) => p.id !== id) ?? [];
+    return this.setIdle(this.idle && (periods.length > 0 || this.idle.since) ? { ...this.idle, periods } : null);
   }
 
   private emitTimer(): void {
@@ -303,6 +355,15 @@ export class MockBackend implements Backend {
     return this.snapshot();
   }
 
+  private statusInfo(taskId: number): TaskStatusInfo {
+    const status = this.statuses.get(taskId) ?? "opentask";
+    return {
+      status,
+      label: STATUS_LABEL[status],
+      options: nextStatuses(status, this.admin).map((s) => ({ status: s, label: STATUS_LABEL[s] })),
+    };
+  }
+
   private rememberRecent(task: TaskRef): void {
     this.recents = [task, ...this.recents.filter((r) => r.taskId !== task.taskId)].slice(0, 5);
   }
@@ -322,11 +383,13 @@ export class MockBackend implements Backend {
         if (email.startsWith("offline@")) this.fail("offline", "Can't reach PMS. Check your internet connection.");
         if (password === "wrong") this.fail("unauthorized", "Incorrect email or password.");
         this.session = this.makeSession(email.trim());
+        this.timer = { ...this.timer, restoring: false };
         this.emit("session:changed", this.session);
         return this.session;
       }
       case "sign_out":
         this.stopInternal();
+        this.timer = { ...this.timer, restoring: false };
         this.session = null;
         this.emitTimer();
         this.emit("session:changed", null);
@@ -349,7 +412,7 @@ export class MockBackend implements Backend {
       }
       case "list_projects":
         this.requireSession();
-        return PROJECTS.map<Project>((p) => ({ id: p.id, name: p.name, clientName: p.clientName }));
+        return PROJECTS.map<Project>((p) => ({ id: p.id, name: p.name, clientName: p.clientName, clientId: p.clientId }));
       case "list_tasks": {
         const { projectId } = a as unknown as Commands["list_tasks"][0];
         return (PROJECTS.find((p) => p.id === projectId)?.tasks ?? []).map(toNode);
@@ -371,11 +434,32 @@ export class MockBackend implements Backend {
       }
       case "recent_tasks":
         return this.recents.slice(0, 5);
+      case "get_task_status":
+        return this.statusInfo((a as unknown as Commands["get_task_status"][0]).taskId);
+      case "set_task_status": {
+        const { task, status } = a as unknown as Commands["set_task_status"][0];
+        if (!this.statusInfo(task.taskId).options.some((o) => o.status === status)) this.fail("validation", "This status change isn't allowed.");
+        const running = this.timer.task?.taskId;
+        const stops = status === "completed" || status === "onhold" || status === "opentask";
+        if (stops && running !== undefined && running !== task.taskId)
+          this.fail("busy", `Your timer is running on another task. Stop it before changing this one to ${STATUS_LABEL[status]}.`);
+        if (status === "inprogress" && running !== task.taskId) this.handle("start_timer", { task } as never);
+        this.statuses.set(task.taskId, status);
+        if (stops && running === task.taskId) {
+          this.stopInternal();
+          this.emitTimer();
+        }
+        return this.statusInfo(task.taskId);
+      }
       case "get_timer":
+        return this.snapshot();
+      case "retry_connection":
+        this.setOnline(true);
         return this.snapshot();
       case "start_timer": {
         const { task } = a as unknown as Commands["start_timer"][0];
         this.rememberRecent(task);
+        this.statuses.set(task.taskId, "inprogress");
         return this.setTimer({
           state: "working",
           timeLogId: this.nextLogId++,
@@ -413,9 +497,18 @@ export class MockBackend implements Backend {
       }
       case "end_break":
         return this.setTimer({ state: "working", breakInfo: null });
-      case "submit_idle_note":
-        this.idleNotes.push((a as unknown as Commands["submit_idle_note"][0]).text);
-        return undefined;
+      case "get_idle_question":
+        return this.idle;
+      case "submit_idle_reason": {
+        const answer = a as unknown as Commands["submit_idle_reason"][0];
+        this.idleAnswers.push(answer);
+        return this.answerIdle(answer.id);
+      }
+      case "skip_idle_reason": {
+        const { id } = a as unknown as Commands["skip_idle_reason"][0];
+        this.idleSkipped.push(id);
+        return this.answerIdle(id);
+      }
       case "overtime_decision": {
         const { continueOvertime } = a as unknown as Commands["overtime_decision"][0];
         if (!continueOvertime) {

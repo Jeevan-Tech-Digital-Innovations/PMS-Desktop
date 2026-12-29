@@ -35,12 +35,20 @@ pub trait SecretStore: Send + Sync {
 pub struct KeychainStore {
     service: &'static str,
     memory: MemoryStore,
+    /// Last value seen in the keychain, used only when a read fails (a keyring that is locked or restarting
+    /// after sleep must not look like "signed out").
+    cache: MemoryStore,
     warned: AtomicBool,
 }
 
 impl KeychainStore {
     pub fn new() -> Self {
-        Self { service: KEYCHAIN_SERVICE, memory: MemoryStore::default(), warned: AtomicBool::new(false) }
+        Self {
+            service: KEYCHAIN_SERVICE,
+            memory: MemoryStore::default(),
+            cache: MemoryStore::default(),
+            warned: AtomicBool::new(false),
+        }
     }
 
     fn warn_once(&self, what: &str, key: &str, e: &keyring::Error) {
@@ -59,15 +67,25 @@ impl Default for KeychainStore {
 impl SecretStore for KeychainStore {
     fn get(&self, key: &str) -> Option<String> {
         if let Some(v) = self.memory.get(key) {
+            // An earlier write failed, so the keychain still holds the previous (rotated) value: try again.
+            if keyring::Entry::new(self.service, key).and_then(|e| e.set_password(&v)).is_ok() {
+                self.memory.delete(key);
+                self.cache.set(key, &v);
+            }
             return Some(v);
         }
-        let entry = keyring::Entry::new(self.service, key).ok()?;
-        match entry.get_password() {
-            Ok(v) if !v.is_empty() => Some(v),
-            Ok(_) | Err(keyring::Error::NoEntry) => None,
+        match keyring::Entry::new(self.service, key).and_then(|e| e.get_password()) {
+            Ok(v) if !v.is_empty() => {
+                self.cache.set(key, &v);
+                Some(v)
+            }
+            Ok(_) | Err(keyring::Error::NoEntry) => {
+                self.cache.delete(key);
+                None
+            }
             Err(e) => {
                 self.warn_once("read", key, &e);
-                None
+                self.cache.get(key)
             }
         }
     }
@@ -76,6 +94,7 @@ impl SecretStore for KeychainStore {
         match keyring::Entry::new(self.service, key).and_then(|e| e.set_password(value)) {
             Ok(()) => {
                 self.memory.delete(key);
+                self.cache.set(key, value);
                 true
             }
             Err(e) => {
@@ -87,6 +106,7 @@ impl SecretStore for KeychainStore {
     }
     fn delete(&self, key: &str) {
         self.memory.delete(key);
+        self.cache.delete(key);
         if let Ok(e) = keyring::Entry::new(self.service, key) {
             let _ = e.delete_credential();
         }
@@ -186,6 +206,13 @@ struct AuthResponse {
     user: Option<AxisUser>,
     #[serde(default)]
     memberships: Option<Vec<Membership>>,
+    /// App → role in the active company, e.g. `{"pms": "member"}`.
+    #[serde(default)]
+    roles: Option<serde_json::Value>,
+}
+
+fn pms_role(roles: Option<&serde_json::Value>) -> Option<String> {
+    roles.map(|r| r.get("pms").and_then(|v| v.as_str()).unwrap_or("").to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -195,6 +222,23 @@ struct SwitchResponse {
     active_tenant_id: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+    #[serde(default)]
+    roles: Option<serde_json::Value>,
+}
+
+/// Whether a refresh response really says "this session is over". Only Axis may sign the employee out: after a
+/// sleep or a network change the answer can come from a captive portal, proxy, firewall or Cloudflare instead,
+/// and those must be retried.
+fn is_session_rejected(status: u16, body: &str) -> bool {
+    let lower = body.trim_start().to_ascii_lowercase();
+    if lower.contains("cloudflare") || lower.contains("error code: 10") {
+        return false;
+    }
+    match status {
+        401 => !lower.starts_with('<'),
+        400 | 403 => serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v.is_object()),
+        _ => false,
+    }
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -206,6 +250,8 @@ pub struct AuthState {
     pub user: AxisUser,
     pub memberships: Vec<Membership>,
     pub active_tenant_id: String,
+    /// PMS role in the active company; empty when Axis did not say.
+    pub pms_role: String,
 }
 
 /// Public view of the signed-in identity (no tokens).
@@ -214,6 +260,8 @@ pub struct Identity {
     pub user: AxisUser,
     pub memberships: Vec<Membership>,
     pub active_tenant_id: String,
+    /// PMS role in the active company; empty when Axis did not say.
+    pub pms_role: String,
 }
 
 pub struct Auth {
@@ -282,6 +330,7 @@ impl Auth {
             user: s.user.clone(),
             memberships: s.memberships.clone(),
             active_tenant_id: s.active_tenant_id.clone(),
+            pms_role: s.pms_role.clone(),
         })
     }
 
@@ -302,12 +351,15 @@ impl Auth {
             .or_else(|| prev.as_ref().map(|p| p.active_tenant_id.clone()))
             .or_else(|| memberships.first().map(|m| m.tenant_id.clone()))
             .unwrap_or_default();
+        let pms_role =
+            pms_role(r.roles.as_ref()).or_else(|| prev.as_ref().map(|p| p.pms_role.clone())).unwrap_or_default();
         *guard = Some(AuthState {
             access_token: r.access_token,
             expires_at: expiry(r.expires_in),
             user,
             memberships,
             active_tenant_id: active,
+            pms_role,
         });
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -376,7 +428,7 @@ impl Auth {
                     .map_err(|_| AppError::server("Unexpected refresh response from Axis."))?;
                 self.apply(r)
             }
-            400 | 401 | 403 if !text.contains("error code: 1010") => {
+            _ if is_session_rejected(status, &text) => {
                 log::warn!("Axis rejected the refresh token ({status}); signing out");
                 let was_signed_in = self.is_signed_in();
                 self.store.delete(REFRESH_KEY);
@@ -386,7 +438,8 @@ impl Auth {
                 }
                 Err(AppError::unauthorized("Your session has ended. Please sign in again."))
             }
-            _ => Err(AppError::from_status(status, &text)),
+            // Anything else is temporary (retryable): the stored session is kept.
+            _ => Err(AppError::server(format!("Couldn't renew your session ({status}). We'll retry automatically."))),
         }
     }
 
@@ -429,6 +482,8 @@ impl Auth {
             s.access_token = r.access_token;
             s.expires_at = expiry(r.expires_in);
             s.active_tenant_id = r.active_tenant_id.unwrap_or_else(|| tenant_id.to_string());
+            // Another company, another role: never carry the old one over.
+            s.pms_role = pms_role(r.roles.as_ref()).unwrap_or_default();
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -436,6 +491,8 @@ impl Auth {
 
     /// Revoke the refresh token at Axis (best effort) and forget everything locally.
     pub async fn sign_out(&self) {
+        // Wait for a refresh in flight, or it would store a new token after we deleted this one.
+        let _guard = self.refresh_lock.lock().await;
         if let Some(rt) = self.store.get(REFRESH_KEY) {
             let res = self.post_json("mobile/logout", json!({ "refresh_token": rt }), None).await;
             if let Err(e) = res {
@@ -444,6 +501,13 @@ impl Auth {
         }
         self.store.delete(REFRESH_KEY);
         self.clear_local();
+    }
+
+    /// Unit tests: signed in as user `u1` with a PMS role, without a server.
+    #[cfg(test)]
+    pub(crate) fn sign_in_for_test(&self, role: &str) {
+        let r = json!({"access_token": "t", "refresh_token": "r", "expires_in": 900, "user": {"id": "u1"}, "roles": {"pms": role}});
+        self.apply(serde_json::from_value(r).unwrap()).unwrap();
     }
 
     fn clear_local(&self) {
@@ -463,7 +527,7 @@ mod tests {
         let body = r#"{"access_token":"a","refresh_token":"r","expires_in":900,"active_tenant_id":"t1",
             "user":{"id":"u1","email":"e@x.com","first_name":"Anita","last_name":"Rao","display_name":null,"avatar_url":null},
             "memberships":[{"tenant_id":"t1","tenant_name":"Acme","slug":"acme","status":"active","apps_enabled":["pms"]}],
-            "roles":{},"permissions":[],"active_orgs":[]}"#;
+            "roles":{"pms":"member"},"permissions":[],"active_orgs":[]}"#;
         let r: AuthResponse = serde_json::from_str(body).unwrap();
         assert_eq!(r.memberships.as_ref().unwrap()[0].tenant_name.as_deref(), Some("Acme"));
         assert_eq!(r.user.as_ref().unwrap().best_display_name(), "Anita Rao");
@@ -472,6 +536,122 @@ mod tests {
         assert!(auth.is_signed_in());
         assert!(auth.has_stored_session());
         assert_eq!(auth.identity().unwrap().active_tenant_id, "t1");
+        assert_eq!(auth.identity().unwrap().pms_role, "member");
+    }
+
+    #[test]
+    fn only_axis_can_end_the_session() {
+        assert!(is_session_rejected(401, r#"{"message":"Refresh token revoked"}"#));
+        assert!(is_session_rejected(401, ""));
+        assert!(is_session_rejected(400, r#"{"error":"invalid_grant"}"#));
+        assert!(is_session_rejected(403, r#"{"message":"User disabled"}"#));
+        // Captive portal, proxy, firewall, Cloudflare, server trouble.
+        assert!(!is_session_rejected(403, "<html><body>Sign in to Wi-Fi</body></html>"));
+        assert!(!is_session_rejected(401, "<!DOCTYPE html><title>Proxy login</title>"));
+        assert!(!is_session_rejected(403, "error code: 1010"));
+        assert!(!is_session_rejected(403, r#"{"title":"Error 1020","type":"https://developers.cloudflare.com/x"}"#));
+        assert!(!is_session_rejected(400, "Bad Request"));
+        assert!(!is_session_rejected(429, r#"{"message":"slow down"}"#));
+        assert!(!is_session_rejected(503, ""));
+    }
+
+    /// One-shot stub of Axis: answers the next request with `status` and `body`.
+    fn serve_once(status: u16, content_type: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut c, _)) = l.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = c.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An address where nothing listens (the connection is refused): an offline PC.
+    fn closed_port() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        format!("http://{addr}")
+    }
+
+    fn signed_in(base: String) -> Auth {
+        let auth = Auth::new(reqwest::Client::new(), base, Arc::new(MemoryStore::default()));
+        auth.apply(AuthResponse {
+            access_token: "a1".into(),
+            refresh_token: Some("r1".into()),
+            expires_in: Some(900),
+            active_tenant_id: None,
+            user: None,
+            memberships: None,
+            roles: None,
+        })
+        .unwrap();
+        auth
+    }
+
+    async fn refresh_now(auth: &Auth) -> AppResult<()> {
+        let generation = auth.generation.load(Ordering::SeqCst);
+        auth.refresh(generation).await
+    }
+
+    #[tokio::test]
+    async fn captive_portal_answer_keeps_the_session() {
+        let auth = signed_in(serve_once(403, "text/html", "<html><body>Sign in to Wi-Fi</body></html>"));
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert!(err.is_retryable(), "{err}");
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn cloudflare_block_keeps_the_session() {
+        let auth = signed_in(serve_once(403, "text/plain", "error code: 1010"));
+        assert!(refresh_now(&auth).await.is_err());
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn axis_outage_keeps_the_session() {
+        let auth = signed_in(serve_once(503, "text/plain", "Service Unavailable"));
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert!(err.is_retryable());
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn no_network_keeps_the_session() {
+        let auth = signed_in(closed_port());
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Offline);
+        assert!(auth.is_signed_in());
+        assert!(auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn axis_rejecting_the_token_signs_out() {
+        let auth = signed_in(serve_once(401, "application/json", r#"{"message":"Refresh token revoked"}"#));
+        let err = refresh_now(&auth).await.unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Unauthorized);
+        assert!(!auth.is_signed_in());
+        assert!(!auth.has_stored_session());
+    }
+
+    #[tokio::test]
+    async fn restore_without_network_is_retryable_not_a_sign_out() {
+        let auth = signed_in(closed_port());
+        let err = auth.restore().await.unwrap_err();
+        assert!(err.is_retryable());
+        assert!(auth.has_stored_session(), "the stored session must survive a failed restore");
     }
 
     #[test]

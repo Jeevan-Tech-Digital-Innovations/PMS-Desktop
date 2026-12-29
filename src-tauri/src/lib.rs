@@ -1,5 +1,6 @@
 //! PMS Desktop 2: Rust core. Contract with the React screen: docs/ARCHITECTURE.md.
 
+pub mod alerts;
 pub mod alive;
 pub mod api;
 pub mod app;
@@ -8,12 +9,14 @@ pub mod catalog;
 pub mod commands;
 pub mod config;
 pub mod error;
+pub mod idle_reason;
 pub mod queue;
 #[cfg(debug_assertions)]
 pub mod e2e;
 #[cfg(debug_assertions)]
 pub mod selftest;
 pub mod settings;
+pub mod task_status;
 pub mod time;
 pub mod timer;
 pub mod tracker;
@@ -67,7 +70,10 @@ pub fn run() {
             commands::list_subtasks,
             commands::search_tasks,
             commands::recent_tasks,
+            commands::get_task_status,
+            commands::set_task_status,
             commands::get_timer,
+            commands::retry_connection,
             commands::start_timer,
             commands::pause_timer,
             commands::resume_timer,
@@ -76,7 +82,9 @@ pub fn run() {
             commands::list_break_reasons,
             commands::start_break,
             commands::end_break,
-            commands::submit_idle_note,
+            commands::get_idle_question,
+            commands::submit_idle_reason,
+            commands::skip_idle_reason,
             commands::overtime_decision,
             commands::open_pms_web,
             commands::app_info,
