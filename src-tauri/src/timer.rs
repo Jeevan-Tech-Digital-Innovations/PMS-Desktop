@@ -87,8 +87,6 @@ pub struct TimerModel {
     pub overtime_accepted_on: Option<NaiveDate>,
     pub log: Option<ActiveLog>,
     pub break_info: Option<BreakState>,
-    /// Log the idle note belongs to (the IDLE log), kept until a new idle period or stop.
-    pub idle_note_log: Option<i64>,
     /// When the timer was started locally (15 s grace against a stale "no timer" poll).
     pub local_start: Option<Instant>,
     base: Totals,
@@ -110,7 +108,6 @@ impl TimerModel {
             overtime_accepted_on: None,
             log: None,
             break_info: None,
-            idle_note_log: None,
             local_start: None,
             base: Totals::default(),
             base_at: now,
@@ -175,7 +172,6 @@ impl TimerModel {
         self.state = state;
         self.log = Some(log);
         self.break_info = None;
-        self.idle_note_log = None;
         self.overtime_prompted = false;
         self.local_start = if local { Some(now) } else { None };
         self.sync_totals(totals, now);
@@ -205,7 +201,6 @@ impl TimerModel {
             self.log = None;
             self.overtime = false;
             self.overtime_prompted = false;
-            self.idle_note_log = None;
             self.local_start = None;
             let t = self.base;
             self.base = Totals { task: 0, ..t };

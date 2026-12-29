@@ -7,6 +7,7 @@ use tauri::State;
 
 use crate::app::Core;
 use crate::error::AppResult;
+use crate::idle_reason::IdleQuestion;
 use crate::types::*;
 
 type CoreState<'a> = State<'a, Arc<Core>>;
@@ -122,8 +123,18 @@ pub async fn end_break(core: CoreState<'_>) -> AppResult<TimerSnapshot> {
 }
 
 #[tauri::command]
-pub async fn submit_idle_note(core: CoreState<'_>, text: String) -> AppResult<()> {
-    core.submit_idle_note(&text).await
+pub async fn get_idle_question(core: CoreState<'_>) -> AppResult<Option<IdleQuestion>> {
+    Ok(core.idle_question())
+}
+
+#[tauri::command]
+pub async fn submit_idle_reason(core: CoreState<'_>, id: i64, reason_type: String, note: String) -> AppResult<Option<IdleQuestion>> {
+    core.submit_idle_reason(id, &reason_type, &note).await
+}
+
+#[tauri::command]
+pub async fn skip_idle_reason(core: CoreState<'_>, id: i64) -> AppResult<Option<IdleQuestion>> {
+    core.skip_idle_reason(id).await
 }
 
 #[tauri::command]

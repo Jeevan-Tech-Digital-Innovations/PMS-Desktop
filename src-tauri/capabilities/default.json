@@ -36,7 +36,9 @@
     "allow-list-break-reasons",
     "allow-start-break",
     "allow-end-break",
-    "allow-submit-idle-note",
+    "allow-get-idle-question",
+    "allow-submit-idle-reason",
+    "allow-skip-idle-reason",
     "allow-overtime-decision",
     "allow-open-pms-web",
     "allow-app-info"

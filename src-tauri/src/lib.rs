@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod commands;
 pub mod config;
 pub mod error;
+pub mod idle_reason;
 pub mod queue;
 #[cfg(debug_assertions)]
 pub mod e2e;
@@ -81,7 +82,9 @@ pub fn run() {
             commands::list_break_reasons,
             commands::start_break,
             commands::end_break,
-            commands::submit_idle_note,
+            commands::get_idle_question,
+            commands::submit_idle_reason,
+            commands::skip_idle_reason,
             commands::overtime_decision,
             commands::open_pms_web,
             commands::app_info,

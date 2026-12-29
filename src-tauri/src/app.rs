@@ -16,6 +16,7 @@ use crate::auth::{Auth, SecretStore};
 use crate::catalog::{self, Catalog};
 use crate::config::Config;
 use crate::error::{AppError, AppResult, ErrorCode};
+use crate::idle_reason::{self, IdleQuestion, IdleReasons, IdleSetup, Step};
 use crate::queue::{Job, Queue};
 use crate::settings::{SettingsCache, TrackApps, TrackingSettings};
 use crate::task_status::{self, TaskStatus};
@@ -32,6 +33,8 @@ const FIRST_RUN_FILE: &str = "first-run-notice-accepted";
 const RECOVERY_POLL: Duration = Duration::from_secs(5);
 /// How often new review / completed notifications are looked for.
 const ALERT_POLL: Duration = Duration::from_secs(30);
+/// One per second: how long to wait for the period of an idle time that just ended.
+const IDLE_PERIOD_TRIES: u32 = 6;
 
 #[derive(Default)]
 struct Track {
@@ -76,6 +79,9 @@ pub struct Core {
     alive: AliveFile,
     pending: Mutex<Option<Pending>>,
     alerts: alerts::Seen,
+    idle_reasons: Mutex<IdleReasons>,
+    /// Ask PMS-API again which idle time needs a reason.
+    idle_check: tokio::sync::Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,6 +127,8 @@ impl Core {
             alive,
             pending: Mutex::new(pending),
             alerts,
+            idle_reasons: Mutex::default(),
+            idle_check: tokio::sync::Notify::new(),
         })
     }
 
@@ -280,6 +288,7 @@ impl Core {
             crate::tray::refresh(app, self);
         }
         self.poll_now.notify_one();
+        self.idle_check.notify_one();
         Ok(s)
     }
 
@@ -287,6 +296,8 @@ impl Core {
         self.settings.clear();
         self.catalog.clear();
         lock(&self.reasons).clear();
+        *lock(&self.idle_reasons) = IdleReasons::default();
+        self.emit_idle_question();
     }
 
     pub async fn sign_out(&self) -> AppResult<()> {
@@ -735,22 +746,6 @@ impl Core {
         Ok(self.emit_timer())
     }
 
-    pub async fn submit_idle_note(&self, text: &str) -> AppResult<()> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err(AppError::validation("Please enter a note."));
-        }
-        if text.chars().count() > 120 {
-            return Err(AppError::validation("Notes can be at most 120 characters."));
-        }
-        let log_id = {
-            let m = lock(&self.timer);
-            m.idle_note_log.or_else(|| m.log.as_ref().map(|l| l.id))
-        };
-        let log_id = log_id.ok_or_else(|| AppError::validation("There's no idle period to add a note to."))?;
-        self.api.add_note(log_id, text).await
-    }
-
     pub async fn overtime_decision(&self, continue_overtime: bool) -> AppResult<TimerSnapshot> {
         let _g = self.op.lock().await;
         if !continue_overtime {
@@ -812,24 +807,13 @@ impl Core {
                 Ok(log) => {
                     if let Some(id) = log.id {
                         m.set_log(id, log_start(log));
-                        m.idle_note_log = Some(id);
                     }
                 }
-                Err(e) => {
-                    log::warn!("IDLE transition failed: {e}");
-                    m.idle_note_log = m.log.as_ref().map(|l| l.id);
-                }
+                Err(e) => log::warn!("IDLE transition failed: {e}"),
             }
         }
         self.retarget_tracking();
-        let note = self.settings.peek().unwrap_or_default().idle_note;
-        self.ui.prompt(events::IDLE_STARTED, IdleStarted { idle_seconds: idle_secs, note });
-        if !self.silent() {
-            if note != IdleNoteMode::Off {
-                self.ui.show_window();
-            }
-            self.ui.notify("You're idle", "No activity detected, so work time is paused until you're back.");
-        }
+        self.ui.notify("You're idle", "No activity detected, so work time is paused until you're back.");
         self.emit_timer();
     }
 
@@ -855,7 +839,6 @@ impl Core {
             }
         }
         self.retarget_tracking();
-        self.ui.prompt(events::IDLE_ENDED, IdleEnded { resumed: true });
         if automatic {
             self.ui.toast(ToastKind::Success, "Tracking resumed");
         }
@@ -883,10 +866,124 @@ impl Core {
         if self.stop_locked(true, None).await.is_ok() {
             let mins = self.cfg.timings.idle_autostop.as_secs() / 60;
             let msg = format!("Your timer was stopped after {mins} minutes of inactivity.");
-            self.ui.prompt(events::IDLE_ENDED, IdleEnded { resumed: false });
             self.ui.toast(ToastKind::Warning, msg.clone());
             self.ui.notify("Timer stopped", &msg);
         }
+    }
+
+    // ── Reason for idle time (`idle_reason.rs`) ─────────────────────────────
+
+    pub fn idle_question(&self) -> Option<IdleQuestion> {
+        lock(&self.idle_reasons).question.clone()
+    }
+
+    fn emit_idle_question(&self) {
+        self.ui.emit(events::IDLE_QUESTION, self.idle_question());
+    }
+
+    /// Once per idle time, so that a changed setting applies to the next one.
+    async fn load_idle_setup(&self) {
+        let setup = match self.api.idle_setup().await {
+            Ok(s) => s,
+            // PMS-API without this feature.
+            Err(e) if e.code == ErrorCode::Validation => IdleSetup::OFF,
+            Err(e) => {
+                log::debug!("idle setup: {e}");
+                return;
+            }
+        };
+        if self.timer_state() == TimerState::Idle {
+            lock(&self.idle_reasons).set_setup(setup);
+        }
+    }
+
+    /// The person has been away long enough: open the question now, so that it waits for them.
+    fn ask_idle_reason(&self, setup: IdleSetup, idle_secs: u64) {
+        let since = Local::now() - chrono::Duration::seconds(idle_secs as i64);
+        lock(&self.idle_reasons).ask(setup, since.to_rfc3339());
+        self.emit_idle_question();
+        self.ui.show_window();
+        self.ui.notify("What were you doing?", "You've been idle for a while. Please give a reason when you're back.");
+    }
+
+    /// Bring the question in line with PMS-API: after idle time ended, at start, after sign-in, when the network
+    /// returns. `Err`: try again later; an open question stays as it is.
+    async fn refresh_idle_question(&self) -> AppResult<()> {
+        if !self.auth.is_signed_in() {
+            return Ok(());
+        }
+        let Some(account) = self.alert_account() else { return Ok(()) };
+        if self.settings.get(&self.api).await.mode == TrackingMode::Silent {
+            return Ok(());
+        }
+        let setup = match self.api.idle_setup().await {
+            Err(e) if e.code == ErrorCode::Validation => IdleSetup::OFF,
+            r => r?,
+        };
+        // Back from the idle time we asked about: PMS-API stores its period just after the timer call.
+        let awaited = self.timer_state() != TimerState::Idle && self.idle_question().is_some_and(|q| q.since.is_some());
+        let mut list = Vec::new();
+        if setup.enabled {
+            for attempt in 0..IDLE_PERIOD_TRIES {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                list = self.api.idle_awaiting_reason().await?;
+                if !awaited || lock(&self.idle_reasons).has_new(&list) {
+                    break;
+                }
+            }
+        }
+        if self.alert_account().as_ref() != Some(&account) {
+            return Ok(());
+        }
+        // Stopped while offline: PMS-API hears about it at the next poll, and has no period before that.
+        if awaited && lock(&self.pending).is_some() && !lock(&self.idle_reasons).has_new(&list) {
+            return Err(AppError::offline());
+        }
+        let idle = self.timer_state() == TimerState::Idle;
+        let (before, after) = {
+            let mut r = lock(&self.idle_reasons);
+            let before = r.question.clone();
+            r.update(setup, list, idle);
+            (before, r.question.clone())
+        };
+        if before != after {
+            self.emit_idle_question();
+        }
+        match (before.is_some(), after.is_some()) {
+            (false, true) => {
+                self.ui.show_window();
+                self.ui.notify("What were you doing?", "Some of your idle time still needs a reason.");
+            }
+            (true, false) => self.ui.toast(ToastKind::Info, "No reason is needed for your idle time."),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub async fn submit_idle_reason(&self, id: i64, reason_type: &str, note: &str) -> AppResult<Option<IdleQuestion>> {
+        let note = idle_reason::check_answer(reason_type, note).map_err(AppError::validation)?;
+        let res = self.api.submit_idle_reason(id, reason_type, note).await;
+        self.idle_answered(id, res)
+    }
+
+    pub async fn skip_idle_reason(&self, id: i64) -> AppResult<Option<IdleQuestion>> {
+        let res = self.api.skip_idle_reason(id).await;
+        self.idle_answered(id, res)
+    }
+
+    fn idle_answered(&self, id: i64, res: AppResult<()>) -> AppResult<Option<IdleQuestion>> {
+        if let Err(e) = res {
+            // Refused, for example already answered on the website or the setting changed: show the current state.
+            if e.code == ErrorCode::Validation {
+                self.idle_check.notify_one();
+            }
+            return Err(e);
+        }
+        lock(&self.idle_reasons).answered(id);
+        self.emit_idle_question();
+        Ok(self.idle_question())
     }
 
     // ── Tracking (apps, activity, screenshots) ──────────────────────────────
@@ -1067,6 +1164,8 @@ impl Core {
                         if let Some(why) = p.reason {
                             self.announce_stop(at, why);
                         }
+                        // That log may have been idle time.
+                        self.idle_check.notify_one();
                     }
                     Err(e) if e.is_retryable() => log::info!("ending the old log is postponed: {e}"),
                     Err(e) => {
@@ -1320,6 +1419,23 @@ impl Core {
             }
         });
 
+        let c = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut failed = false;
+            loop {
+                tokio::select! {
+                    () = c.idle_check.notified() => {}
+                    () = c.api.recovered() => {}
+                    () = tokio::time::sleep(idle_reason::RETRY), if failed => {}
+                }
+                let res = c.refresh_idle_question().await;
+                failed = res.is_err();
+                if let Err(e) = res {
+                    log::debug!("idle reasons: {e}");
+                }
+            }
+        });
+
         // Ubuntu: stop the timer on shutdown / restart (systemd-logind) and learn the exact sleep start.
         #[cfg(target_os = "linux")]
         crate::tracker::logind::spawn(self.clone());
@@ -1390,10 +1506,18 @@ impl Core {
         let mut last_sample = Instant::now();
         let mut last_flush = Instant::now();
         let mut next = fastrand::f64;
+        let mut was_idle = false;
         loop {
             iv.tick().await;
             let now = Instant::now();
             let snap = self.snapshot();
+            // Whatever ended the idle time (input, stop, sleep, another task, the website).
+            let is_idle = snap.state == TimerState::Idle;
+            if was_idle && !is_idle {
+                lock(&self.idle_reasons).idle_ended();
+                self.idle_check.notify_one();
+            }
+            was_idle = is_idle;
             let key = (snap.state, snap.online, snap.queued, snap.restoring);
             if snap.state != TimerState::Stopped || last_emitted != Some(key) {
                 self.ui.emit(events::TIMER_CHANGED, snap.clone());
@@ -1473,6 +1597,18 @@ impl Core {
             }
             if snap.state != TimerState::Idle {
                 *lock(&self.last_resume_attempt) = None;
+            } else if let Some(idle_secs) = sys_idle
+                && !self.silent()
+            {
+                let step = lock(&self.idle_reasons).step(idle_secs, now);
+                match step {
+                    Some(Step::LoadSetup) => {
+                        let c = self.clone();
+                        tokio::spawn(async move { c.load_idle_setup().await });
+                    }
+                    Some(Step::Ask(setup)) => self.ask_idle_reason(setup, idle_secs),
+                    None => {}
+                }
             }
 
             // Tracking only while working and unlocked.
@@ -1788,5 +1924,68 @@ mod tests {
         let e = core.set_task_status(task(5), "completed").await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Validation);
         assert!(calls(&seen).is_empty(), "nothing was sent");
+    }
+
+    /// Idle period API: the period shows up at the second request for the list, as it does right after a timer call.
+    fn stub_idle(setup: (u16, Value)) -> (String, Calls) {
+        let (mut lists, mut done) = (0, false);
+        serve(move |line, _| match line {
+            "GET /employees/me" => (200, json!({"data": {"id": "u1"}})),
+            "GET /idle-periods/setup" => setup.clone(),
+            "GET /idle-periods/awaiting-reason" => {
+                lists += 1;
+                let p = json!({"id": 12, "taskName": "T", "startTime": "2026-12-29T10:15:00", "endTime": "2026-12-29T11:05:00", "durationSeconds": 3000});
+                (200, json!({"success": true, "data": if lists < 2 || done { vec![] } else { vec![p] }}))
+            }
+            "PUT /idle-periods/12/reason" | "PUT /idle-periods/12/skip" => {
+                done = true;
+                (200, json!({"success": true, "data": {}}))
+            }
+            _ => (200, json!(0)),
+        })
+    }
+
+    const IDLE_ON: IdleSetup = IdleSetup { enabled: true, mandatory: true, threshold_minutes: 15 };
+
+    #[tokio::test]
+    async fn the_idle_question_waits_for_its_period_and_sends_the_reason() {
+        let (base, seen) = stub_idle((200, json!({"success": true, "data": {"enabled": true, "mandatory": true, "thresholdMinutes": 15}})));
+        let core = core(base, "member", Some(5));
+        core.ask_idle_reason(IDLE_ON, 901);
+        assert!(core.idle_question().unwrap().periods.is_empty());
+        core.refresh_idle_question().await.unwrap();
+        let q = core.idle_question().unwrap();
+        assert!(q.mandatory && q.since.is_none());
+        assert_eq!(q.periods[0].id, 12);
+
+        assert_eq!(core.submit_idle_reason(12, "MEETING", " ").await.unwrap_err().code, ErrorCode::Validation);
+        assert!(calls(&seen).is_empty());
+        assert_eq!(core.submit_idle_reason(12, "MEETING", " Client call ").await.unwrap(), None);
+        let sent = calls(&seen);
+        assert_eq!(sent.len(), 1);
+        let body = sent[0].strip_prefix("PUT /idle-periods/12/reason ").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"reasonType": "MEETING", "note": "Client call"}));
+        core.refresh_idle_question().await.unwrap();
+        assert_eq!(core.idle_question(), None);
+    }
+
+    #[tokio::test]
+    async fn an_api_without_idle_reasons_asks_nothing() {
+        let (base, _) = stub_idle((404, json!({})));
+        let core = core(base, "member", Some(5));
+        core.refresh_idle_question().await.unwrap();
+        assert_eq!(core.idle_question(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failing_idle_check_keeps_the_question_and_the_session() {
+        for code in [401, 500] {
+            let (base, _) = stub_idle((code, json!({})));
+            let core = core(base, "member", Some(5));
+            core.ask_idle_reason(IDLE_ON, 901);
+            assert!(core.refresh_idle_question().await.is_err());
+            assert!(core.idle_question().is_some());
+            assert!(core.auth.is_signed_in() && core.api.is_online() && core.is_running(), "{code}");
+        }
     }
 }

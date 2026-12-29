@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::auth::Auth;
 use crate::config;
 use crate::error::{AppError, AppResult};
+use crate::idle_reason::{IdlePeriod, IdleSetup};
 use crate::time;
 use crate::types::BreakReason;
 
@@ -436,9 +437,26 @@ impl Api {
         self.put(&format!("/tasks/time-logs/{time_log_id}/breaks/stop"), None).await.map(|_| ())
     }
 
-    pub async fn add_note(&self, time_log_id: i64, text: &str) -> AppResult<()> {
-        let body = json!({ "noteText": text });
-        self.post(&format!("/tasks/time-logs/{time_log_id}/notes"), Some(body)).await.map(|_| ())
+    // ── Reasons for idle time (the reads are optional: a failure is retried and touches nothing else) ──
+
+    pub async fn idle_setup(&self) -> AppResult<IdleSetup> {
+        let v = self.get_optional("/idle-periods/setup").await?.map(unwrap_data);
+        v.as_ref().and_then(IdleSetup::parse).ok_or_else(|| AppError::server("Unexpected response from PMS."))
+    }
+
+    /// Own idle time that still needs a reason, oldest first.
+    pub async fn idle_awaiting_reason(&self) -> AppResult<Vec<IdlePeriod>> {
+        let list = self.get_optional("/idle-periods/awaiting-reason").await?.map(as_list).unwrap_or_default();
+        Ok(list.iter().filter_map(IdlePeriod::parse).collect())
+    }
+
+    pub async fn submit_idle_reason(&self, id: i64, reason_type: &str, note: &str) -> AppResult<()> {
+        let body = json!({ "reasonType": reason_type, "note": note });
+        self.put(&format!("/idle-periods/{id}/reason"), Some(body)).await.map(|_| ())
+    }
+
+    pub async fn skip_idle_reason(&self, id: i64) -> AppResult<()> {
+        self.put(&format!("/idle-periods/{id}/skip"), None).await.map(|_| ())
     }
 
     // ── Tracking uploads ──

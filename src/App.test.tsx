@@ -129,7 +129,7 @@ describe("timer view per state", () => {
     await waitFor(() => expect(document.querySelector("[data-state=away]")).toHaveTextContent("Away"));
     expect(screen.getByRole("button", { name: "Resume" })).toBeInTheDocument();
     await update(() => mock.invoke("resume_timer"));
-    await update(() => mock.triggerIdle("off"));
+    await update(() => mock.triggerIdle(null));
     expect(await screen.findByText("Idle")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
@@ -190,25 +190,47 @@ describe("timer view per state", () => {
 });
 
 describe("prompts", () => {
-  it("idle note: mandatory has no Skip, optional does; submit sends the text", async () => {
+  it("idle reason: opens while away, can be sent after the return, no Skip when mandatory", async () => {
     const { user, mock } = setupApp({ signedIn: true });
     await screen.findByRole("button", { name: "Start" });
     await act(async () => void (await mock.invoke("start_timer", { task: TASK })));
 
-    await act(async () => mock.triggerIdle("mandatory"));
-    const dialog = await screen.findByRole("dialog", { name: "You were idle" });
-    expect(within(dialog).queryByRole("button", { name: "Skip" })).not.toBeInTheDocument();
+    await act(async () => mock.triggerIdle(true));
+    const dialog = await screen.findByRole("dialog", { name: "What were you doing?" });
+    expect(dialog).toHaveTextContent(/You've been idle since/);
+    await user.click(within(dialog).getByRole("radio", { name: "Meeting" }));
+    await user.type(within(dialog).getByLabelText("Note"), " Client call ");
     expect(within(dialog).getByRole("button", { name: "Submit" })).toBeDisabled();
-    await user.type(within(dialog).getByRole("textbox"), "In a meeting");
-    await user.click(within(dialog).getByRole("button", { name: "Submit" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(mock.idleNotes).toEqual(["In a meeting"]);
 
     await act(async () => mock.endIdle(true));
-    await act(async () => mock.triggerIdle("optional"));
-    const optional = await screen.findByRole("dialog", { name: "You were idle" });
-    await user.click(within(optional).getByRole("button", { name: "Skip" }));
+    expect(dialog).toHaveTextContent(/You were idle for 15m/);
+    expect(within(dialog).queryByRole("button", { name: "Skip" })).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Submit" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(mock.idleAnswers).toEqual([{ id: 1, reasonType: "MEETING", note: "Client call" }]);
+  });
+
+  it("idle reason: needs a reason and a note; Skip when optional; asks for each period", async () => {
+    const { user, mock } = setupApp({ signedIn: true });
+    await screen.findByRole("button", { name: "Start" });
+    await act(async () => void (await mock.invoke("start_timer", { task: TASK })));
+    for (let i = 0; i < 2; i++) {
+      await act(async () => mock.triggerIdle());
+      await act(async () => mock.endIdle(true));
+    }
+    const dialog = await screen.findByRole("dialog", { name: "What were you doing?" });
+    expect(dialog).toHaveTextContent("1 more after this one.");
+    const submit = within(dialog).getByRole("button", { name: "Submit" });
+    await user.type(within(dialog).getByLabelText("Note"), "Lunch");
+    expect(submit).toBeDisabled();
+    await user.click(within(dialog).getByRole("radio", { name: "Other" }));
+    await user.click(submit);
+    await waitFor(() => expect(within(dialog).getByLabelText("Note")).toHaveValue(""));
+    expect(within(dialog).getByRole("radio", { name: "Other" })).not.toBeChecked();
+    await user.click(within(dialog).getByRole("button", { name: "Skip" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(mock.idleAnswers).toHaveLength(1);
+    expect(mock.idleSkipped).toEqual([2]);
   });
 
   it("overtime prompt: Continue sets the overtime flag", async () => {
@@ -228,7 +250,7 @@ describe("prompts", () => {
     await screen.findByRole("button", { name: "Start" });
     await act(async () => void (await mock.invoke("start_timer", { task: TASK })));
     await act(async () => {
-      mock.triggerIdle("mandatory");
+      mock.triggerIdle(true);
       mock.triggerOvertime();
       mock.toast("info", "hello");
     });

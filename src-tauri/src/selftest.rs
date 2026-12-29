@@ -81,12 +81,11 @@ async fn run_async() -> i32 {
             Ok(s) => (
                 Some(true),
                 format!(
-                    "mode {:?}, screenshots every {} min, blur {}, apps {:?}, idle note {:?}",
+                    "mode {:?}, screenshots every {} min, blur {}, apps {:?}",
                     s.mode,
                     s.screenshot_interval.as_secs() / 60,
                     s.blur,
-                    s.track_apps,
-                    s.idle_note
+                    s.track_apps
                 ),
             ),
             Err(e) => (Some(false), e.message),

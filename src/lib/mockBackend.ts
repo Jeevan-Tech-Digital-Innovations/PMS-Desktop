@@ -8,7 +8,7 @@ import type {
   Company,
   EventName,
   Events,
-  IdleNoteMode,
+  IdleQuestion,
   Project,
   Session,
   TaskNode,
@@ -189,8 +189,11 @@ export class MockBackend implements Backend {
   private noticeAccepted: boolean;
   private admin: boolean;
   private statuses = new Map<number, TaskStatusKey>();
-  /** Notes submitted through `submit_idle_note` (inspectable in tests). */
-  readonly idleNotes: string[] = [];
+  private idle: IdleQuestion | null = null;
+  private nextIdleId = 1;
+  /** Answers sent through `submit_idle_reason` / `skip_idle_reason` (inspectable in tests). */
+  readonly idleAnswers: Commands["submit_idle_reason"][0][] = [];
+  readonly idleSkipped: number[] = [];
 
   constructor(options: MockOptions = {}) {
     this.opts = {
@@ -257,17 +260,23 @@ export class MockBackend implements Backend {
     this.emitTimer();
   }
 
-  triggerIdle(note: IdleNoteMode = "optional"): void {
+  /** Idle, with the question open as after 15 minutes. `null`: idle for less than that, no question. */
+  triggerIdle(mandatory: boolean | null = false): void {
     if (this.timer.state === "stopped") return;
     this.timer.state = "idle";
     this.emitTimer();
-    if (this.opts.trackingMode === "visible") this.emit("idle:started", { idleSeconds: 300, note });
+    if (this.opts.trackingMode === "visible" && mandatory !== null)
+      this.setIdle({ mandatory, since: new Date(Date.now() - 901_000).toISOString(), periods: this.idle?.periods ?? [] });
   }
 
   endIdle(resumed = true): void {
     if (this.timer.state === "idle" && resumed) this.timer.state = "working";
+    if (this.idle?.since) {
+      const period = { id: this.nextIdleId++, taskName: this.timer.task?.title ?? null, startTime: this.idle.since, endTime: new Date().toISOString(), durationSeconds: 901 };
+      this.setIdle({ ...this.idle, since: null, periods: [...this.idle.periods, period] });
+    }
+    // Like the app, which sends the timer every second: this must not close the question.
     this.emitTimer();
-    this.emit("idle:ended", { resumed });
     if (resumed) this.emit("toast", { kind: "info", message: "Tracking resumed" });
   }
 
@@ -294,6 +303,17 @@ export class MockBackend implements Backend {
 
   private emit<K extends EventName>(event: K, payload: Events[K]): void {
     this.listeners.get(event)?.forEach((fn) => (fn as (p: Events[K]) => void)(payload));
+  }
+
+  private setIdle(q: IdleQuestion | null): IdleQuestion | null {
+    this.idle = q;
+    this.emit("idle:question", q);
+    return q;
+  }
+
+  private answerIdle(id: number): IdleQuestion | null {
+    const periods = this.idle?.periods.filter((p) => p.id !== id) ?? [];
+    return this.setIdle(this.idle && (periods.length > 0 || this.idle.since) ? { ...this.idle, periods } : null);
   }
 
   private emitTimer(): void {
@@ -477,9 +497,18 @@ export class MockBackend implements Backend {
       }
       case "end_break":
         return this.setTimer({ state: "working", breakInfo: null });
-      case "submit_idle_note":
-        this.idleNotes.push((a as unknown as Commands["submit_idle_note"][0]).text);
-        return undefined;
+      case "get_idle_question":
+        return this.idle;
+      case "submit_idle_reason": {
+        const answer = a as unknown as Commands["submit_idle_reason"][0];
+        this.idleAnswers.push(answer);
+        return this.answerIdle(answer.id);
+      }
+      case "skip_idle_reason": {
+        const { id } = a as unknown as Commands["skip_idle_reason"][0];
+        this.idleSkipped.push(id);
+        return this.answerIdle(id);
+      }
       case "overtime_decision": {
         const { continueOvertime } = a as unknown as Commands["overtime_decision"][0];
         if (!continueOvertime) {

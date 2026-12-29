@@ -131,26 +131,6 @@ pub struct TimerSnapshot {
     pub restoring: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum IdleNoteMode {
-    Off,
-    Optional,
-    Mandatory,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IdleStarted {
-    pub idle_seconds: u64,
-    pub note: IdleNoteMode,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct IdleEnded {
-    pub resumed: bool,
-}
-
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToastKind {
@@ -185,8 +165,7 @@ pub struct AppInfo {
 pub mod events {
     pub const TIMER_CHANGED: &str = "timer:changed";
     pub const SESSION_CHANGED: &str = "session:changed";
-    pub const IDLE_STARTED: &str = "idle:started";
-    pub const IDLE_ENDED: &str = "idle:ended";
+    pub const IDLE_QUESTION: &str = "idle:question";
     pub const OVERTIME_PROMPT: &str = "overtime:prompt";
     pub const TOAST: &str = "toast";
     pub const NAVIGATE: &str = "navigate";
@@ -208,9 +187,5 @@ mod tests {
         let n = TaskNode { id: 1, title: "x".into(), status: None, has_children: true };
         assert!(serde_json::to_string(&n).unwrap().contains("\"hasChildren\":true"));
         assert_eq!(serde_json::to_string(&TimerState::Break).unwrap(), "\"break\"");
-        assert_eq!(
-            serde_json::to_string(&IdleStarted { idle_seconds: 300, note: IdleNoteMode::Optional }).unwrap(),
-            r#"{"idleSeconds":300,"note":"optional"}"#
-        );
     }
 }

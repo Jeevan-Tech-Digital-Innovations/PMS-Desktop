@@ -88,7 +88,7 @@ Response shapes: see `src-tauri/src/api.rs`; many wrap data in `{data: ...}`.
 
 | Purpose | Call |
 |---|---|
-| Profile + tracking settings | `GET /employees/me` → `data.{screenshotTimer ("5min."/"10min."/"15min."), screenshotBlur ("On"/"Off"), screenshotNotifications ("Enable"/"Disable"), trackAppsUrls ("OFF"/"Track Apps only"/"Track URLs only"/"Track Apps & URLs both"), idleNotesSetting, trackingScenario ("Visible"/"Silent")}` |
+| Profile + tracking settings | `GET /employees/me` → `data.{screenshotTimer ("5min."/"10min."/"15min."), screenshotBlur ("On"/"Off"), screenshotNotifications ("Enable"/"Disable"), trackAppsUrls ("OFF"/"Track Apps only"/"Track URLs only"/"Track Apps & URLs both"), trackingScenario ("Visible"/"Silent")}` |
 | Projects (assigned) | `GET /projects` |
 | Tasks of a project | `GET /projects/{projectId}/tasks` |
 | Sub-tasks (also sub-sub) | `GET /tasks/{taskId}/subtasks` |
@@ -101,7 +101,7 @@ Response shapes: see `src-tauri/src/api.rs`; many wrap data in `{data: ...}`.
 | Heartbeat (**required**: server ends timers with no heartbeat for 5 min, ending the log at the last heartbeat) | `PUT /tasks/time-logs/{timeLogId}/heartbeat` every 30 s |
 | Breaks | `GET /breaks/reasons`, `POST /tasks/time-logs/{timeLogId}/breaks/start` `{breakReasonId}`, `PUT /tasks/time-logs/{timeLogId}/breaks/stop` |
 | Review / completed alerts | `GET /notifications/unread-count` every 30 s → `{unreadCount}`; `GET /notifications` → `{notifications: [{id, notificationType, message, senderName, isRead}]}` only when the count changed (or every 10 min while something is unread) |
-| Idle note | `POST /tasks/time-logs/{timeLogId}/notes` `{noteText}` (1–120 chars) |
+| Reasons for idle time | `GET /idle-periods/setup`, `GET /idle-periods/awaiting-reason`, `PUT /idle-periods/{id}/reason` `{reasonType, note}`, `PUT /idle-periods/{id}/skip` |
 | Screenshot | `POST /screenshots/upload/{timeLogId}` multipart: `file` (JPEG), `capturedAt`, `keyboardActivityPercent`, `mouseActivityPercent`, `activeWindowTitle` |
 | App usage | `POST /activity/apps/bulk` `[{appName, url, startTime, endTime, durationSeconds, timeLogId}]` |
 
@@ -163,7 +163,9 @@ type TimerSnapshot = {
 | `list_break_reasons` | – | `BreakReason[]` |
 | `start_break` | `{ reasonId }` | `TimerSnapshot` |
 | `end_break` | – | `TimerSnapshot` |
-| `submit_idle_note` | `{ text }` | `void` |
+| `get_idle_question` | – | `{ mandatory, since, periods: { id, taskName, startTime, endTime, durationSeconds }[] } \| null` |
+| `submit_idle_reason` | `{ id; reasonType: "MEETING" \| "CALL" \| "OFFLINE_WORK" \| "OTHER"; note }` (note 1–500 characters) | same as `get_idle_question` |
+| `skip_idle_reason` | `{ id }` (only when not mandatory) | same as `get_idle_question` |
 | `overtime_decision` | `{ continueOvertime: boolean }` | `TimerSnapshot` |
 | `open_pms_web` | – | `void` |
 | `app_info` | – | `{ version: string; platform: "windows" \| "linux" \| "macos"; apiUrl: string; dev: boolean; linuxSession: "x11" \| "wayland" \| null }` |
@@ -191,8 +193,7 @@ the timer running.
 |---|---|---|
 | `timer:changed` | `TimerSnapshot` | any state change, and every 1 s while running (UI never counts time itself) |
 | `session:changed` | `Session \| null` | sign in/out, company switch, forced sign-out |
-| `idle:started` | `{ idleSeconds: number; note: "off" \| "optional" \| "mandatory" }` | 5 min without input (visible mode only shows UI) |
-| `idle:ended` | `{ resumed: boolean }` | input returned |
+| `idle:question` | result of `get_idle_question` | idle time needs a reason, or the question changed or closed |
 | `overtime:prompt` | `{}` | 8 h of work reached (visible mode) |
 | `toast` | `{ kind: "info" \| "success" \| "warning" \| "error"; message: string }` | short feedback |
 | `navigate` | `{ to: "picker" \| "timer" }` | tray "Choose another task…" |
@@ -200,9 +201,13 @@ the timer running.
 ## 6. Rules carried over from the Electron app (keep exactly)
 
 - **Idle:** no keyboard/mouse input for 5 min (system idle time) → transition `IDLE` on the server and subtract those 5 min
-  from work time; show the idle note per `idleNotesSetting` (match case-insensitively: "disabled" → off, contains
-  "not mandatory" → optional, "mandatory" → mandatory). Input returns → transition `ACTIVE_PRODUCTIVE` (if that fails, start a
-  new log on the same task) and toast "Tracking resumed". 60 min idle → stop the timer and notify.
+  from work time. Input returns → transition `ACTIVE_PRODUCTIVE` (if that fails, start a
+  new log on the same task) and toast "Tracking resumed". 60 min idle (counted from the last input) → stop the timer and notify.
+- **Reason for idle time** (`idle_reason.rs`, API guide: PMS-API `docs/idle-time-reasons.md`): settings from
+  `GET /idle-periods/setup`, read once per idle time. One second after `thresholdMinutes` without input the question opens and
+  stays open. After the idle time ended (however it ended) `GET /idle-periods/awaiting-reason` gives its period, tried for up
+  to 6 s; also checked at start, after sign-in and when the network returns. A failure is retried every 30 s and touches
+  neither the timer nor the session. No questions in silent mode, or when the API has no such endpoint.
 - **Breaks:** reasons from the API with `durationLimitMinutes`; fallback limit by name (tea/coffee/snack 15 min,
   lunch/dinner/meal 30 min); warn once when the limit passes. Capture and idle detection pause during a break.
 - **Overtime:** at 8 h of work → prompt "Continue as overtime?" → `OVERTIME` transition, or stop.
@@ -294,7 +299,7 @@ PMS-API stores a notification for the project manager and the task's creator whe
 | | Visible | Silent |
 |---|---|---|
 | Window | Opens on tray click and at start-up when signed out | Opens only from the tray |
-| Notifications / toasts / idle note / overtime prompt | Yes | None (idle rules still apply silently; overtime continues as overtime) |
+| Notifications / toasts / idle reason / overtime prompt | Yes | None (idle rules still apply silently; overtime continues as overtime) |
 | Task choice | Employee picks | Employee picks (no auto-start) |
 | Tray | Full menu | Same icon, short menu: Open, Pause/Stop, About, Quit |
 | First sign-in | One-time notice: "This computer's activity (screenshots, apps and idle time) is tracked by your company while a timer runs." Must be accepted. | Same |
