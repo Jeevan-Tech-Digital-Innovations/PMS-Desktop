@@ -270,13 +270,15 @@ Platform sources:
 | | Windows | Ubuntu, Xorg session | Ubuntu, Wayland session |
 |---|---|---|---|
 | Idle time | `GetLastInputInfo` | XScreenSaver extension (`x11rb`), else GNOME Mutter | GNOME Mutter `org.gnome.Mutter.IdleMonitor.GetIdletime` (D-Bus) |
+| Keyboard / mouse activity | Raw Input (event headers) | XInput2 raw events (`x11rb`) | Not distinguished: same value for both |
 | Active window | `active-win-pos-rs` | `active-win-pos-rs` (EWMH `_NET_ACTIVE_WINDOW`, `/proc/<pid>/exe`) | X11 (XWayland) windows only; otherwise app `"Unknown"`, empty title |
 | Screenshots | `xcap` (GDI) | X11 root window via `x11rb` (all monitors) | Not available (no X11 root); a failure is logged once per run |
 | Tray | Click toggles the window | AppIndicator: click opens the menu; menu item **Open PMS Desktop** | same |
 
 - Screenshots: every `screenshotTimer` minutes (default 10), at a random moment inside each interval; all monitors stitched
   side by side; longest edge ≤ 1920 px; JPEG quality 70; `screenshotBlur = On` → pixelate (downscale ×16 then upscale);
-  activity % for the interval = share of 10 s samples with input (keyboard/mouse not distinguished; send the same value in both fields).
+  activity % for the interval = share of 10 s samples with input, counted separately for keyboard and mouse
+  (`tracker/input.rs`; only the kind of device is read, never the key). Input of an unknown kind counts for both.
 - App usage: poll the active window every 5 s; a session closes when the program or title changes; flush every 60 s.
 - Offline queue: screenshots and app-usage batches are written to `<app data>/queue/` and retried with backoff
   (5 s → 5 min); cap 500 MB / 7 days; heartbeats are not queued.

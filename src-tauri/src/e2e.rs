@@ -12,6 +12,7 @@ use crate::app::Core;
 use crate::auth::MemoryStore;
 use crate::config::{Config, Timings};
 use crate::queue::Job;
+use crate::tracker::idle::Activity;
 use crate::types::{TimerSnapshot, TimerState};
 
 struct Row {
@@ -191,11 +192,12 @@ async fn flow(core: &Arc<Core>, r: &mut Report) -> Result<(), String> {
     // Screenshot through the real capture path, uploaded now instead of via the queue.
     let blur = core.settings.get(&core.api).await.blur;
     step!("screenshot capture + upload", match core.capture_job().await {
-        Ok(Some((Job::Screenshot { time_log_id, captured_at, activity_percent, active_window_title }, jpeg, _))) => {
+        Ok(Some((Job::Screenshot { time_log_id, captured_at, keyboard_percent, mouse_percent, active_window_title }, jpeg, _))) => {
             let kb = jpeg.len() / 1024;
-            match core.api.upload_screenshot(time_log_id, jpeg, &captured_at, activity_percent, &active_window_title).await {
+            let activity = Activity { keyboard: keyboard_percent, mouse: mouse_percent.unwrap_or(keyboard_percent) };
+            match core.api.upload_screenshot(time_log_id, jpeg, &captured_at, activity, &active_window_title).await {
                 Ok(id) => Ok(format!(
-                    "screenshotId {}, log {time_log_id}, {kb} KB, blur {blur}, activity {activity_percent}%",
+                    "screenshotId {}, log {time_log_id}, {kb} KB, blur {blur}, {activity:?}",
                     id.map(|i| i.to_string()).unwrap_or_else(|| "?".into())
                 )),
                 Err(e) => Err(e.message),

@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::api::Api;
 use crate::error::{AppResult, ErrorCode};
+use crate::tracker::idle::Activity;
 
 pub const MAX_BYTES: u64 = 500 * 1024 * 1024;
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -24,7 +25,16 @@ const BACKOFF_MAX: u64 = 300;
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Job {
     #[serde(rename_all = "camelCase")]
-    Screenshot { time_log_id: i64, captured_at: String, activity_percent: u8, active_window_title: String },
+    Screenshot {
+        time_log_id: i64,
+        captured_at: String,
+        /// Up to 2.1.0 one value for both: `activityPercent`, no `mousePercent`. Such files can still be queued.
+        #[serde(alias = "activityPercent")]
+        keyboard_percent: u8,
+        #[serde(default)]
+        mouse_percent: Option<u8>,
+        active_window_title: String,
+    },
     #[serde(rename_all = "camelCase")]
     AppUsage { items: Value },
 }
@@ -178,9 +188,10 @@ impl Queue {
             return Ok(());
         };
         match meta.job {
-            Job::Screenshot { time_log_id, captured_at, activity_percent, active_window_title } => {
+            Job::Screenshot { time_log_id, captured_at, keyboard_percent, mouse_percent, active_window_title } => {
                 let Ok(jpeg) = std::fs::read(self.blob_path(stem)) else { return Ok(()) };
-                api.upload_screenshot(time_log_id, jpeg, &captured_at, activity_percent, &active_window_title).await.map(|_| ())
+                let activity = Activity { keyboard: keyboard_percent, mouse: mouse_percent.unwrap_or(keyboard_percent) };
+                api.upload_screenshot(time_log_id, jpeg, &captured_at, activity, &active_window_title).await.map(|_| ())
             }
             Job::AppUsage { items } => api.app_usage(&items).await.map(|_| ()),
         }
@@ -299,7 +310,8 @@ mod tests {
             Job::Screenshot {
                 time_log_id: 1,
                 captured_at: "2026-11-14T10:00:00+05:30".into(),
-                activity_percent: 50,
+                keyboard_percent: 50,
+                mouse_percent: Some(20),
                 active_window_title: "x".into(),
             },
             Some(&[1, 2, 3]),
@@ -319,9 +331,19 @@ mod tests {
 
     #[test]
     fn job_json_roundtrip() {
-        let j = Job::Screenshot { time_log_id: 7, captured_at: "t".into(), activity_percent: 9, active_window_title: "w".into() };
+        let shot = |mouse_percent| Job::Screenshot {
+            time_log_id: 7,
+            captured_at: "t".into(),
+            keyboard_percent: 9,
+            mouse_percent,
+            active_window_title: "w".into(),
+        };
+        let j = shot(Some(4));
         let s = serde_json::to_string(&j).unwrap();
         assert!(s.contains("\"kind\":\"screenshot\"") && s.contains("\"timeLogId\":7"));
         assert_eq!(serde_json::from_str::<Job>(&s).unwrap(), j);
+        // Queued by 2.1.0 or older.
+        let old = r#"{"kind":"screenshot","timeLogId":7,"capturedAt":"t","activityPercent":9,"activeWindowTitle":"w"}"#;
+        assert_eq!(serde_json::from_str::<Job>(old).unwrap(), shot(None));
     }
 }

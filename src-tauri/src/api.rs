@@ -14,6 +14,7 @@ use crate::config;
 use crate::error::{AppError, AppResult};
 use crate::idle_reason::{IdlePeriod, IdleSetup};
 use crate::time;
+use crate::tracker::idle::Activity;
 use crate::types::BreakReason;
 
 pub fn build_client() -> reqwest::Client {
@@ -466,12 +467,11 @@ impl Api {
         time_log_id: i64,
         jpeg: Vec<u8>,
         captured_at: &str,
-        activity_percent: u8,
+        activity: Activity,
         active_window_title: &str,
     ) -> AppResult<Option<i64>> {
         let url = self.url(&format!("/screenshots/upload/{time_log_id}"));
         let file_name = format!("screenshot_{time_log_id}_{}.jpg", chrono::Utc::now().timestamp_millis());
-        let pct = activity_percent.to_string();
         let text = self
             .send(|c| {
                 let part = reqwest::multipart::Part::bytes(jpeg.clone())
@@ -481,8 +481,8 @@ impl Api {
                 let form = reqwest::multipart::Form::new()
                     .part("file", part)
                     .text("capturedAt", captured_at.to_string())
-                    .text("keyboardActivityPercent", pct.clone())
-                    .text("mouseActivityPercent", pct.clone())
+                    .text("keyboardActivityPercent", activity.keyboard.to_string())
+                    .text("mouseActivityPercent", activity.mouse.to_string())
                     .text("activeWindowTitle", active_window_title.to_string());
                 c.post(&url).multipart(form)
             })

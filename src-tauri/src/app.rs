@@ -23,6 +23,7 @@ use crate::task_status::{self, TaskStatus};
 use crate::timer::{self, Action, ActiveLog, BreakState, TimerModel, Totals};
 use crate::tracker::apps::{self, UsageTracker, WindowInfo};
 use crate::tracker::idle::{self, ActivitySampler};
+use crate::tracker::input;
 use crate::tracker::power::{self, PowerEvent, PowerWatch};
 use crate::tracker::screenshot::{self, ScreenshotSchedule};
 use crate::types::*;
@@ -812,6 +813,10 @@ impl Core {
                 Err(e) => log::warn!("IDLE transition failed: {e}"),
             }
         }
+        if !res.is_ok_and(|l| l.id.is_some()) {
+            // PMS-API may have opened the new log although its answer got lost: find out now, not in 30 s.
+            self.poll_now.notify_one();
+        }
         self.retarget_tracking();
         self.ui.notify("You're idle", "No activity detected, so work time is paused until you're back.");
         self.emit_timer();
@@ -1054,15 +1059,21 @@ impl Core {
         let Some(log_id) = log_id else { return Ok(None) };
         let activity = {
             let mut t = lock(&self.track);
-            let p = t.sampler.percent();
+            let a = t.sampler.activity();
             t.sampler.reset();
-            p
+            a
         };
         let title = self.window_title_for_upload(settings.track_apps);
         let captured_at = crate::time::api_now();
         let blur = settings.blur;
         let jpeg = tokio::task::spawn_blocking(move || screenshot::capture_jpeg(blur)).await.map_err(|e| e.to_string())??;
-        let job = Job::Screenshot { time_log_id: log_id, captured_at, activity_percent: activity, active_window_title: title };
+        let job = Job::Screenshot {
+            time_log_id: log_id,
+            captured_at,
+            keyboard_percent: activity.keyboard,
+            mouse_percent: Some(activity.mouse),
+            active_window_title: title,
+        };
         Ok(Some((job, jpeg, settings.screenshot_notifications)))
     }
 
@@ -1116,8 +1127,10 @@ impl Core {
         let _ = self.heartbeat_once().await;
     }
 
-    /// One heartbeat for the open log. `Ok(false)` when no log is open.
+    /// One heartbeat for the open log. `Ok(false)` when no log is open. Waits for a running timer call (`op`): a
+    /// transition ends the old log, which must not get a heartbeat any more.
     pub(crate) async fn heartbeat_once(&self) -> AppResult<bool> {
+        let _g = self.op.lock().await;
         let id = lock(&self.timer).log.as_ref().map(|l| l.id);
         let Some(id) = id else { return Ok(false) };
         match self.api.heartbeat(id).await {
@@ -1622,7 +1635,7 @@ impl Core {
             if now.duration_since(last_sample) >= t.activity_sample {
                 last_sample = now;
                 if let Some(i) = sys_idle {
-                    lock(&self.track).sampler.record(i, t.activity_sample.as_secs());
+                    lock(&self.track).sampler.record(i, input::ages(), t.activity_sample.as_secs());
                 }
             }
             if now.duration_since(last_app_poll) >= t.app_poll {
@@ -1924,6 +1937,33 @@ mod tests {
         let e = core.set_task_status(task(5), "completed").await.unwrap_err();
         assert_eq!(e.code, ErrorCode::Validation);
         assert!(calls(&seen).is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_during_a_transition_goes_to_the_new_log() {
+        let (base, seen) = stub("inprogress");
+        let core = core(base, "member", Some(5));
+        let transition = core.op.lock().await;
+        let c = core.clone();
+        let beat = tokio::spawn(async move { c.heartbeat_once().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(calls(&seen).is_empty(), "nothing goes to the old log (80)");
+        lock(&core.timer).set_log(81, None);
+        drop(transition);
+        assert!(beat.await.unwrap().unwrap());
+        let sent = calls(&seen);
+        assert!(sent.len() == 1 && sent[0].starts_with("PUT /tasks/time-logs/81/heartbeat"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn keyboard_and_mouse_activity_are_sent_in_their_own_fields() {
+        let (base, seen) = stub("inprogress");
+        let core = core(base, "member", Some(5));
+        let activity = idle::Activity { keyboard: 12, mouse: 34 };
+        core.api.upload_screenshot(80, vec![1], "t", activity, "w").await.unwrap();
+        let sent = calls(&seen)[0].clone();
+        assert!(sent.contains("name=\"keyboardActivityPercent\"\r\n\r\n12\r\n"), "{sent}");
+        assert!(sent.contains("name=\"mouseActivityPercent\"\r\n\r\n34\r\n"), "{sent}");
     }
 
     /// Idle period API: the period shows up at the second request for the list, as it does right after a timer call.
