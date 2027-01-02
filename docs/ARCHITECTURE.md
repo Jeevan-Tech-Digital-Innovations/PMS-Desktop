@@ -74,6 +74,12 @@ returns `403 error code: 1010` for library default user agents.
   running), the value is held in memory for this run only and the employee signs in again next start; the refresh token
   is never written to a file. The device id (not a secret) also gets a file copy in the data folder in that case. The
   access token is kept in memory.
+- macOS (`mac_keychain.rs`): a keychain entry belongs to the exact build that saved it, unless the app has an Apple
+  certificate. The app never shows the keychain password popup; it removes an entry it may not read, so the employee
+  signs in once after an update. The device id always has the file copy there, so it stays the same.
+- macOS keeps the Screen Recording permission for the app's signing certificate. `macos-build.yml` signs every build
+  with the same self-made certificate (secrets `MACOS_SIGNING_CERTIFICATE`, `MACOS_SIGNING_PASSWORD`) and fails if the
+  signature is not tied to it. A different certificate makes macOS ask every employee again.
 - Refresh 60 s before expiry, and once on any 401 from PMS-API (then retry the call once). Sign out only when Axis
   itself rejects the refresh token (400/403 with a JSON body, or 401). HTML pages and Cloudflare blocks (captive portal,
   proxy, firewall) and every other status keep the session and are retried.

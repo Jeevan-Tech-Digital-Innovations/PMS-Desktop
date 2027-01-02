@@ -1,6 +1,7 @@
 name: macOS test build
 
-# Test DMG (universal: Apple Silicon and Intel) against production. Ad-hoc signed, not notarized, never released.
+# Test DMG (universal: Apple Silicon and Intel) against production. Signed with our own certificate, not notarized,
+# never released.
 on:
   push:
     branches:
@@ -9,6 +10,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # SHA-1 of our signing certificate. macOS ties the employees' permissions to it, so it must stay the same.
+  SIGNING_SHA1: B60BAFC24394957D6186F53F785088F3E12D0DC9
 
 jobs:
   build:
@@ -35,8 +40,27 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Import the signing certificate
+        run: bash scripts/import-mac-certificate.sh
+        env:
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+
       - name: Build DMG
         run: npm run tauri build -- --target universal-apple-darwin --bundles app,dmg
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.SIGNING_SHA1 }}
+
+      - name: Check the signature of the app in the DMG
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          app="$RUNNER_TEMP/dmg/PMS Desktop.app"
+          codesign --verify --strict --deep --verbose=2 "$app"
+          hash=$(echo "$SIGNING_SHA1" | tr A-F a-f)
+          for arch in arm64 x86_64; do
+            codesign -d -r- --arch "$arch" "$app" 2>&1 | tee "$RUNNER_TEMP/requirement"
+            grep -Eq "identifier \"com.jeevantech.pms.desktop\" and certificate (leaf|root) = H\"$hash\"" "$RUNNER_TEMP/requirement"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -45,5 +69,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # The app embeds the built screens; the tests do not need the real ones.
+      - run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Import the signing certificate
+        run: bash scripts/import-mac-certificate.sh
+        env:
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+
+      - name: Keychain tests across two builds
+        run: bash scripts/test-mac-keychain.sh "$SIGNING_SHA1"

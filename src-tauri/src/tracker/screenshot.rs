@@ -127,28 +127,39 @@ pub fn process(images: &[RgbaImage], blur: bool) -> Result<Vec<u8>, String> {
     encode_jpeg(&img, JPEG_QUALITY)
 }
 
-/// macOS Screen Recording permission. Without it the OS returns only the wallpaper instead of an error,
-/// so it is checked before every capture. The first request shows the system prompt; later ones do nothing.
 #[cfg(target_os = "macos")]
-pub fn ensure_screen_access() -> Result<(), String> {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
-        fn CGRequestScreenCaptureAccess() -> bool;
-    }
-    // SAFETY: both take no arguments and only query or request the permission.
-    if unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// macOS Screen Recording permission. Without it the OS returns only the wallpaper instead of an error,
+/// so it is checked before every capture. Never shows a popup.
+#[cfg(target_os = "macos")]
+fn check_screen_access() -> Result<(), String> {
+    // SAFETY: takes no arguments and only queries the permission.
+    if unsafe { CGPreflightScreenCaptureAccess() } {
         Ok(())
     } else {
         Err("Screen Recording permission is not granted".to_string())
     }
 }
 
+/// Ask for the permission if it is missing. Called once per start: this is the only place that shows the system popup.
+#[cfg(target_os = "macos")]
+pub fn request_screen_access() -> Result<(), String> {
+    check_screen_access().or_else(|e| {
+        // SAFETY: takes no arguments and only requests the permission.
+        if unsafe { CGRequestScreenCaptureAccess() } { Ok(()) } else { Err(e) }
+    })
+}
+
 /// Capture every monitor, ordered left to right. Blocking: call via `spawn_blocking`.
 #[cfg(not(target_os = "linux"))]
 pub fn capture_all() -> Result<Vec<RgbaImage>, String> {
     #[cfg(target_os = "macos")]
-    ensure_screen_access()?;
+    check_screen_access()?;
     let mut monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
     monitors.sort_by_key(|m| (m.x().unwrap_or(0), m.y().unwrap_or(0)));
     let mut images = Vec::new();

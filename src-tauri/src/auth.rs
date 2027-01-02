@@ -43,12 +43,24 @@ pub struct KeychainStore {
 
 impl KeychainStore {
     pub fn new() -> Self {
+        Self::for_service(KEYCHAIN_SERVICE)
+    }
+
+    fn for_service(service: &'static str) -> Self {
+        #[cfg(target_os = "macos")]
+        crate::mac_keychain::disable_popups();
         Self {
-            service: KEYCHAIN_SERVICE,
+            service,
             memory: MemoryStore::default(),
             cache: MemoryStore::default(),
             warned: AtomicBool::new(false),
         }
+    }
+
+    fn entry(&self, key: &str) -> keyring::Result<keyring::Entry> {
+        #[cfg(target_os = "macos")]
+        crate::mac_keychain::remove_if_from_another_build(self.service, key);
+        keyring::Entry::new(self.service, key)
     }
 
     fn warn_once(&self, what: &str, key: &str, e: &keyring::Error) {
@@ -68,13 +80,13 @@ impl SecretStore for KeychainStore {
     fn get(&self, key: &str) -> Option<String> {
         if let Some(v) = self.memory.get(key) {
             // An earlier write failed, so the keychain still holds the previous (rotated) value: try again.
-            if keyring::Entry::new(self.service, key).and_then(|e| e.set_password(&v)).is_ok() {
+            if self.entry(key).and_then(|e| e.set_password(&v)).is_ok() {
                 self.memory.delete(key);
                 self.cache.set(key, &v);
             }
             return Some(v);
         }
-        match keyring::Entry::new(self.service, key).and_then(|e| e.get_password()) {
+        match self.entry(key).and_then(|e| e.get_password()) {
             Ok(v) if !v.is_empty() => {
                 self.cache.set(key, &v);
                 Some(v)
@@ -91,7 +103,7 @@ impl SecretStore for KeychainStore {
     }
     /// `false` when the value is only held in memory (callers may keep a non-secret copy elsewhere).
     fn set(&self, key: &str, value: &str) -> bool {
-        match keyring::Entry::new(self.service, key).and_then(|e| e.set_password(value)) {
+        match self.entry(key).and_then(|e| e.set_password(value)) {
             Ok(()) => {
                 self.memory.delete(key);
                 self.cache.set(key, value);
@@ -107,7 +119,7 @@ impl SecretStore for KeychainStore {
     fn delete(&self, key: &str) {
         self.memory.delete(key);
         self.cache.delete(key);
-        if let Ok(e) = keyring::Entry::new(self.service, key) {
+        if let Ok(e) = self.entry(key) {
             let _ = e.delete_credential();
         }
     }
@@ -308,8 +320,9 @@ impl Auth {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        // The device id is not a secret; keep a file copy when the keychain only held it in memory.
-        if !self.store.set(DEVICE_KEY, &id) {
+        // The device id is not a secret; keep a file copy when the keychain only held it in memory, and always on
+        // macOS, where an update of the app cannot read the old entry (mac_keychain.rs).
+        if !self.store.set(DEVICE_KEY, &id) || cfg!(target_os = "macos") {
             let _ = std::fs::create_dir_all(config::data_dir());
             let _ = std::fs::write(&file, &id);
         }
@@ -658,5 +671,61 @@ mod tests {
     fn numeric_ids_become_strings() {
         let m: Membership = serde_json::from_str(r#"{"tenant_id": 42}"#).unwrap();
         assert_eq!(m.tenant_id, "42");
+    }
+}
+
+/// Real keychain, run by scripts/test-mac-keychain.sh from copies of this test program that macOS sees as different
+/// builds of the app. The names say which build runs the step.
+#[cfg(all(test, target_os = "macos"))]
+mod mac_keychain_tests {
+    use super::*;
+
+    fn store() -> KeychainStore {
+        KeychainStore::for_service("com.jeevantech.pms.desktop.test")
+    }
+
+    #[test]
+    #[ignore]
+    fn old_build_saves() {
+        let s = store();
+        assert!(s.set(REFRESH_KEY, "old"));
+        assert!(s.set(REFRESH_KEY, "old rotated"));
+    }
+
+    #[test]
+    #[ignore]
+    fn old_build_reads_after_restart() {
+        assert_eq!(store().get(REFRESH_KEY).as_deref(), Some("old rotated"));
+    }
+
+    #[test]
+    #[ignore]
+    fn new_build_starts_signed_out_and_saves() {
+        let s = store();
+        assert_eq!(s.get(REFRESH_KEY), None, "the entry of the old build must not be readable");
+        assert!(s.set(REFRESH_KEY, "new"));
+        assert_eq!(s.get(REFRESH_KEY).as_deref(), Some("new"));
+    }
+
+    #[test]
+    #[ignore]
+    fn new_build_reads_after_restart() {
+        assert_eq!(store().get(REFRESH_KEY).as_deref(), Some("new"));
+    }
+
+    #[test]
+    #[ignore]
+    fn old_build_replaces_without_reading_first() {
+        let s = store();
+        assert!(s.set(REFRESH_KEY, "back"));
+        assert_eq!(s.get(REFRESH_KEY).as_deref(), Some("back"));
+    }
+
+    #[test]
+    #[ignore]
+    fn old_build_signs_out() {
+        let s = store();
+        s.delete(REFRESH_KEY);
+        assert_eq!(s.get(REFRESH_KEY), None);
     }
 }

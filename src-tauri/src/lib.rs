@@ -10,6 +10,8 @@ pub mod commands;
 pub mod config;
 pub mod error;
 pub mod idle_reason;
+#[cfg(target_os = "macos")]
+mod mac_keychain;
 pub mod queue;
 #[cfg(debug_assertions)]
 pub mod e2e;
@@ -101,7 +103,7 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             // Ask for Screen Recording at start-up, not at the first screenshot minutes later.
             #[cfg(target_os = "macos")]
-            if let Err(e) = tracker::screenshot::ensure_screen_access() {
+            if let Err(e) = tracker::screenshot::request_screen_access() {
                 log::warn!("{e}");
             }
             let core = setup_core;
